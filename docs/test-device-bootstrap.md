@@ -1,7 +1,8 @@
-# Yakimo test-machine installation: stage 3 only
+# SoupOS test-machine installation: stage 3 only
 
-This runbook describes one installation method only: extract the stage 3
-archive from another Linux system, chroot into it, install the kernel, and add
+This is the runbook for the first physical test machine. It describes one
+installation method only: extract the stage 3 archive from another Linux
+system, enter it through a private mount namespace, install the kernel, and add
 a boot entry. The older source-bootstrap and container-bootstrap routes are
 intentionally not part of this procedure.
 
@@ -21,16 +22,19 @@ package store and database, the installed recipe tree, a base userspace, a
 compiler toolchain, Git, networking, SysVinit, and OpenRC. It does not contain a
 kernel or bootloader. Those are installed or configured below.
 
-The archive passed extraction, package-installation, and QEMU boot tests. A
-physical-machine installation has not yet been verified. This is a published
-test artifact, not a production installation release.
+The archive passed extraction, package-installation, and QEMU boot tests. The
+ASUS test machine has also booted it into a root console. Networking and the
+full package install/undo checks are not yet verified on physical hardware.
+This is a published test artifact, not a production installation release.
 
 ## 2. Prepare another Linux system and download stage 3
 
 Boot either the machine's existing Linux installation or another
-distribution's live USB. A Yakimo ISO is not required. The environment must
-provide network access, curl, and standard disk, mount, tar, xz, and chroot
-tools.
+distribution's live USB. A SoupOS ISO is not required. The environment must
+provide network access, curl, standard disk and archive tools, and working
+`unshare`, mount-namespace, and `pivot_root` support. The physical route below
+was exercised from a Mint live environment. Other distributions can work, but
+their namespace and security-policy behavior may differ.
 
 Back up data you cannot replace. Partitioning and formatting can destroy data.
 Keep the existing operating system and its boot entry available as a recovery
@@ -110,7 +114,7 @@ Do not format the existing root, EFI, home, recovery, or swap partition. Reuse
 the existing EFI system partition and bootloader. Device names can change
 between an installed system and a live USB, so use the names reported now.
 
-## 4. Create the Yakimo root partition
+## 4. Create the SoupOS root partition
 
 Use an existing disposable partition or unallocated space on the intended disk.
 A 100 GiB or larger ext4 partition is a practical test layout. A separate
@@ -171,7 +175,7 @@ findmnt --source "$TARGET_ROOT"
 
 `findmnt --source` should print nothing. Stop if the target is mounted or used
 as swap. Unmount or disable it only after confirming that it is the disposable
-Yakimo partition.
+SoupOS partition.
 
 ## 5. Format and mount the target
 
@@ -179,7 +183,7 @@ The next command permanently erases `TARGET_ROOT`. Recheck the previous output
 before running it:
 
 ```sh
-mkfs.ext4 -L yakimo "$TARGET_ROOT"
+mkfs.ext4 -L soupos "$TARGET_ROOT"
 ```
 
 Create the mount point:
@@ -188,19 +192,26 @@ Create the mount point:
 mkdir -p "$PKG_ROOT"
 ```
 
-Mount only the new Yakimo partition:
+Mount only the new SoupOS partition:
 
 ```sh
 mount "$TARGET_ROOT" "$PKG_ROOT"
 ```
 
-Verify the mount and record its filesystem UUID:
+Verify the mount and record its resolved device path, filesystem UUID, and
+partition UUID. GRUB uses the filesystem UUID to find its files. The tested
+physical boot entry uses the resolved device path as the kernel's root device:
 
 ```sh
 findmnt "$PKG_ROOT"
+export ROOT_DEVICE=$(readlink -f "$TARGET_ROOT")
 export ROOT_UUID=$(blkid -s UUID -o value "$TARGET_ROOT")
-printf 'ROOT_UUID=%s\n' "$ROOT_UUID"
+export ROOT_PARTUUID=$(blkid -s PARTUUID -o value "$TARGET_ROOT")
+printf 'ROOT_DEVICE=%s\nROOT_UUID=%s\nROOT_PARTUUID=%s\n' \
+    "$ROOT_DEVICE" "$ROOT_UUID" "$ROOT_PARTUUID"
+test -n "$ROOT_DEVICE"
 test -n "$ROOT_UUID"
+test -n "$ROOT_PARTUUID"
 ```
 
 Do not continue unless `findmnt` shows the intended partition at `/mnt/yakimo`.
@@ -221,10 +232,11 @@ test -x "$PKG_ROOT/usr/bin/bash"
 test -d "$PKG_ROOT/var/lib/pkg/recipes"
 ```
 
-No host-side Cargo build, package build, `PKG` variable, or external ports
-checkout is needed for this method.
+No host-side Cargo build, package build, or `PKG` variable is needed. The
+archive's own recipe snapshot is sufficient for its original package set;
+section 8 explains how to select a current ports checkout for newer fixes.
 
-## 7. Mount the filesystems required by the chroot
+## 7. Mount the filesystems required by the target
 
 Mount proc:
 
@@ -252,82 +264,82 @@ Provide a temporary runtime filesystem:
 mount -t tmpfs tmpfs "$PKG_ROOT/run"
 ```
 
-Copy the host's DNS configuration so source downloads work in the chroot:
+Copy the host's DNS configuration so source downloads work in the target:
 
 ```sh
 cp -L /etc/resolv.conf "$PKG_ROOT/etc/resolv.conf"
 ```
 
-Yakimo's Bubblewrap sandbox requires user-namespace support from the **host
-kernel**. Check the generic namespace limit while still in the host root shell:
-
-```sh
-sysctl -n user.max_user_namespaces
-```
-
-If this prints `0`, enable a reasonable limit for the current host session:
-
-```sh
-sysctl -w user.max_user_namespaces=1024
-```
-
-Gentoo kernels normally do not have Debian's
-`kernel.unprivileged_userns_clone` setting; an error about that missing setting
-is not a problem on Gentoo. If `/proc/config.gz` exists, check that the host
-kernel has user namespaces compiled in:
-
-```sh
-zgrep CONFIG_USER_NS /proc/config.gz
-```
-
-The required result is `CONFIG_USER_NS=y`. If the configuration is unavailable,
-use the Bubblewrap check below instead. These namespace settings affect the
-host kernel, not only the Yakimo target.
-
 ## 8. Enter the target and install its kernel
 
-Enter the chroot without retaining the host-side root override:
+Use a private mount namespace and `pivot_root`, not plain `chroot`. On the
+physical test machine, plain `chroot` prevented Bubblewrap from creating its
+user namespace even though `unshare -U true` worked on the host. Run these
+commands one at a time from the host root shell:
 
 ```sh
-env -u PKG_ROOT chroot "$PKG_ROOT" /usr/bin/bash --login
-```
-
-The commands in this section run **inside the Yakimo chroot**. Set the command
-search path:
-
-```sh
+unshare -m /bin/bash
+mount --make-rprivate /
+cd "$PKG_ROOT"
+mkdir -p mnt/host
+pivot_root . mnt/host
+cd /
+unset PKG_ROOT STAGE3 TARGET_ROOT
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+exec /usr/bin/bash --login
 ```
 
-Check the extracted package database and installed files:
+The old live environment is visible at `/mnt/host` only inside this private
+namespace. Do not install packages into it or modify its files. The following
+commands run **inside the SoupOS target**.
+
+Check the extracted package database, installed files, and build sandbox:
 
 ```sh
 pkg db check
 pkg check
-```
-
-Verify that Bubblewrap can create a user namespace before starting a build:
-
-```sh
 bwrap --unshare-user --ro-bind / / /bin/true
 ```
 
-If this fails with a namespace-permission error, stop and correct the host
-kernel's user-namespace support or limit. Do not continue to the package build
-and do not disable Yakimo's sandbox.
+Stop if the Bubblewrap check fails. Do not disable Yakimo's sandbox.
 
-The archive includes a flat local recipe tree at `/var/lib/pkg/recipes`, but the
-CLI must be told to use it for local source builds. Install the kernel and
-wireless regulatory database with that tree selected explicitly:
+The archive includes its recipe tree at `/var/lib/pkg/recipes`, so no
+`--recipe-tree` argument is needed for the versions in that snapshot. Install
+the kernel and wireless regulatory database:
 
 ```sh
-pkg install -y --recipe-tree /var/lib/pkg/recipes linux wireless-regdb
+pkg install -y linux wireless-regdb
 ```
+
+The published archive's recipe snapshot predates the Intel Wi-Fi fixes. To use
+the current recipes, clone the ports repository and select it explicitly:
+
+```sh
+git clone https://github.com/asizeland/ports.git /usr/src/ports
+pkg install -y --recipe-tree /usr/src/ports linux wireless-regdb intel-wifi-firmware
+```
+
+For Intel AX211 hardware, also ensure the compatibility links exist. They are
+needed by the original stage 3 snapshot. The current `base-files` recipe adds
+them and has passed clean build, activation, and resolution checks:
+
+```sh
+ls -ld /lib/modules /lib/firmware
+```
+
+If either path is reported missing, create only the missing link:
+
+```sh
+ln -s ../usr/lib/modules /lib/modules
+ln -s ../usr/lib/firmware /lib/firmware
+```
+
+Do not replace an existing directory or link blindly.
 
 Register the kernel modules:
 
 ```sh
-depmod -a 6.19.14-yakimo
+depmod -b /usr -a 6.19.14-yakimo
 ```
 
 Verify the kernel files:
@@ -339,7 +351,7 @@ test -s /boot/config-6.19.14-yakimo
 
 ## 9. Configure the installed system
 
-Remain inside the chroot. Write the real root filesystem UUID recorded on the
+Remain inside the target. Write the real root filesystem UUID recorded on the
 host to `/etc/fstab`:
 
 ```sh
@@ -355,15 +367,15 @@ cat /etc/fstab
 Set the test hostname:
 
 ```sh
-printf 'yakimo-test\n' > /etc/hostname
+printf 'soupos-test\n' > /etc/hostname
 ```
 
 Set the matching local host entries:
 
 ```sh
 cat > /etc/hosts <<'EOF'
-127.0.0.1 localhost yakimo-test
-::1 localhost yakimo-test
+127.0.0.1 localhost soupos-test
+::1 localhost soupos-test
 EOF
 ```
 
@@ -372,11 +384,18 @@ NetworkManager. It also starts passwordless root consoles on tty1 and ttyS0.
 **Those consoles grant root without authentication. Use them only for isolated
 testing, and install a real login stack before production or multi-user use.**
 
+On a physical machine without a usable serial console, disable the ttyS0 entry
+to prevent the observed `cS` respawning loop:
+
+```sh
+sed -i 's/^cS:/#cS:/' /etc/inittab
+```
+
 The kernel boots the tested ext4 setup directly. Do not add an initrd entry
 unless an initramfs has actually been built. Physical storage, early microcode,
 and other hardware may require kernel or boot-configuration changes.
 
-Leave the chroot:
+Leave the target and return to the host root shell:
 
 ```sh
 exit
@@ -392,17 +411,22 @@ Check the kernel that the host bootloader must load:
 
 ```sh
 test -s "$PKG_ROOT/boot/vmlinuz-6.19.14-yakimo"
-printf 'Root filesystem UUID: %s\n' "$ROOT_UUID"
+printf 'Root device: %s\nRoot filesystem UUID: %s\n' \
+    "$ROOT_DEVICE" "$ROOT_UUID"
 ```
 
 For an existing GRUB installation, add the following entry to the host's
-`/etc/grub.d/40_custom`, preserving that file's existing contents. Replace both
-`CHANGE_ME_ROOT_UUID` occurrences with the value printed above:
+`/etc/grub.d/40_custom`, preserving that file's existing contents. Replace the
+device and UUID placeholders with the values printed above. The direct device
+path is the form verified on the physical machine. Do not use
+`root=UUID=...` without an initramfs: that form caused the physical machine's
+kernel panic. `PARTUUID` is supported by Linux but has not yet been validated in
+this SoupOS setup:
 
 ```grub
-menuentry 'Yakimo test - 6.19.14' {
+menuentry 'SoupOS test - 6.19.14' {
     search --no-floppy --fs-uuid --set=root CHANGE_ME_ROOT_UUID
-    linux /boot/vmlinuz-6.19.14-yakimo root=UUID=CHANGE_ME_ROOT_UUID rootfstype=ext4 rw
+    linux /boot/vmlinuz-6.19.14-yakimo root=CHANGE_ME_ROOT_DEVICE rootfstype=ext4 rw
 }
 ```
 
@@ -414,7 +438,7 @@ grub-mkconfig -o /boot/grub/grub.cfg
 
 If the host uses another bootloader, add the equivalent entry using that
 bootloader's normal configuration mechanism instead. Do not overwrite the
-host's existing Yakimo-independent recovery entry.
+host's existing SoupOS-independent recovery entry.
 
 ## 11. Unmount the target
 
@@ -448,7 +472,7 @@ Unmount dev and its recursive binds:
 umount -R "$PKG_ROOT/dev"
 ```
 
-Finally unmount the Yakimo root:
+Finally unmount the SoupOS root:
 
 ```sh
 umount "$PKG_ROOT"
@@ -457,7 +481,7 @@ umount "$PKG_ROOT"
 If an unmount fails, identify and stop the process using the target. Do not hide
 the problem with a lazy unmount.
 
-Reboot and select **Yakimo test - 6.19.14** from the boot menu. Keep the existing
+Reboot and select **SoupOS test - 6.19.14** from the boot menu. Keep the existing
 operating system entry available as the recovery route.
 
 ## 12. Check the first boot
@@ -491,10 +515,10 @@ getent hosts github.com
 curl -fsSI https://github.com >/dev/null
 ```
 
-Exercise the package manager using its installed recipe tree explicitly:
+Exercise the package manager using its installed recipe tree:
 
 ```sh
-pkg install -y --recipe-tree /var/lib/pkg/recipes tty-solitaire
+pkg install -y tty-solitaire
 test -x /usr/bin/ttysolitaire
 pkg history
 pkg undo -y
@@ -504,6 +528,102 @@ pkg check
 ```
 
 Record any failure with the exact command, relevant build log, `dmesg` excerpt,
-and recipe-tree commit. Do not describe the physical installation as verified
-until the base boot, package checks, networking, installation, and undo checks
-all pass on the real machine.
+and recipe-tree commit. Base boot and package-database checks have passed on the
+ASUS machine, but networking and the package installation/undo exercise remain
+outstanding.
+
+## 13. Physical bring-up checkpoint
+
+The verified machine is an ASUS ROG Zephyrus G16 GU605M1 with an Intel AX211
+Wi-Fi device and an NVIDIA GPU. Its SoupOS root is `/dev/nvme0n1p2`. The
+following results are established:
+
+- The 6.19.14-yakimo kernel boots directly from that device into the Bash root
+  console. The GRUB entry must not contain a nonexistent initrd.
+- The failing serial console was disabled by commenting out the `cS:` line in
+  `/etc/inittab`.
+- `/lib/modules` and `/lib/firmware` point to their `/usr/lib` counterparts.
+  `depmod -b /usr -a 6.19.14-yakimo` is the correct module-registration command.
+- The revised Linux recipe builds `iwlwifi.ko` and `iwlmvm.ko`. The Intel
+  firmware package installs the AX211 firmware. Both passed physical builds,
+  and the resulting package database and file checks were clean.
+- Loading `iwlmvm` creates `wlo1`. It does not yet happen automatically.
+
+On the next boot, load the Wi-Fi operation module and inspect the interface and
+service processes:
+
+```sh
+modprobe iwlmvm
+ip -brief link
+rc-status
+pgrep -a dbus-daemon
+pgrep -a NetworkManager
+pgrep -a wpa_supplicant
+```
+
+OpenRC previously reported D-Bus and NetworkManager as started even though no
+daemons were running. D-Bus had refused to start because `/run/dbus/pid` survived
+a reboot. If `pgrep` confirms that D-Bus is not running, remove its stale runtime
+files and start the services again:
+
+```sh
+rc-service dbus stop
+rm -f /run/dbus/pid /run/dbus/system_bus_socket
+rc-service dbus start
+rc-service NetworkManager restart
+```
+
+Do not remove those files while a live `dbus-daemon` process is using them.
+Making `/run` temporary early in every boot is the proper permanent fix. Its
+place in the OpenRC/eudev startup order is not yet verified; do not add an
+untested fstab entry and assume that it solves the problem.
+
+Next check the `wpa_supplicant` D-Bus policy:
+
+```sh
+cat /etc/dbus-1/system.d/wpa_supplicant.conf
+grep system.d /etc/dbus-1/system.conf
+```
+
+The second command should show that the main D-Bus configuration includes the
+`system.d` directory. If the policy file is absent, create it with:
+
+```sh
+install -d -m 0755 /etc/dbus-1/system.d
+cat > /etc/dbus-1/system.d/wpa_supplicant.conf <<'EOF'
+<busconfig>
+  <policy user="root">
+    <allow own="fi.w1.wpa_supplicant1"/>
+    <allow send_destination="fi.w1.wpa_supplicant1"/>
+    <allow send_interface="fi.w1.wpa_supplicant1"/>
+  </policy>
+</busconfig>
+EOF
+```
+
+The current ports recipe installs this policy and has passed clean build and
+activation checks. After creating or correcting the policy, reload D-Bus and
+start the supplicant only if it is not already running:
+
+```sh
+pkill -HUP dbus-daemon
+wpa_supplicant -u -s -O /run/wpa_supplicant -B
+pgrep -a wpa_supplicant
+nmcli device status
+nmcli device wifi list
+```
+
+Connect with an interactive password prompt so the password is not recorded in
+shell history:
+
+```sh
+nmcli --ask device wifi connect 'YOUR_NETWORK_SSID'
+```
+
+After scanning and connection work, retest the installation and undo exercise in
+section 12. The corrected `wpa_supplicant` and `base-files` recipes have passed
+clean container checks but still need to be applied to the physical installation.
+The remaining permanent fixes are automatic `iwlmvm` loading, early-boot `/run`
+setup, and Intel graphics firmware. The physical logs specifically reported
+missing `i915/mtl_dmc.bin` and `i915/mtl_guc_70.bin`. `nmtui` also remains
+unavailable until its `newt` and `slang` dependencies are packaged.

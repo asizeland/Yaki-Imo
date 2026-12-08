@@ -266,7 +266,7 @@ fn run_target(root: &Path, target: &DkmsTarget, log: &Path, jobs: u32) -> Result
     let attempt_log = scratch.path().join("dkms.log");
     let os_release = scratch.path().join("os-release");
     fs::write(&script, RUNNER).map_err(|e| e.to_string())?;
-    fs::write(&os_release, "ID=yakimo\nPRETTY_NAME=Yakimo\n").map_err(|e| e.to_string())?;
+    fs::write(&os_release, "ID=soupos\nPRETTY_NAME=SoupOS\n").map_err(|e| e.to_string())?;
 
     let cmd: Vec<String> = vec![
         "bash".into(),

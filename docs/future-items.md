@@ -121,13 +121,20 @@ installed DKMS modules on real hardware.
 ## Base images and installer
 
 A development stage 3 path now exists. `image/build-stage3.sh` builds a fresh
-67-package root in the Debian container, including the static package manager,
-package store and database, recipes, base userspace, compiler, networking, Git,
-and init system. It excludes build workspaces, runtime state, and external cache
-links. `e2e/stage3.sh` verifies and extracts the archive, uses its own `pkg` to
-install Linux and wireless regulatory firmware, and boots the result in QEMU.
-The archive has a SHA-256 checksum, not yet a signed release manifest. A
-physical-machine boot remains outstanding.
+base root in the Debian container, including the static package manager, package
+store and database, recipes, base userspace, compiler, networking, Git, init
+system, wireless regulatory data, and Intel Wi-Fi firmware. It excludes the
+kernel, build workspaces, runtime state, and external cache links.
+`e2e/stage3.sh` verifies and extracts the archive, checks the included wireless
+files and service policy, uses the archive's own `pkg` to install Linux, and
+boots the result in QEMU.
+The tested archive and its SHA-256 file are available from the
+[`yakimo-stage3` Yakimo release](https://github.com/asizeland/yakimo-stage3/releases/tag/Yakimo).
+The archive has a SHA-256 checksum, not yet a signed release manifest. The ASUS
+test machine has booted the published base into its root console. Full physical
+validation remains outstanding: Intel Wi-Fi service integration, package
+install/undo checks, and graphics firmware still need work. The dedicated
+installer remains deferred until that installed system is stable.
 
 Build the installer from this known-working base rather than as a substitute for
 proving the bootstrap. A FreeBSD-style installer can offer a short text flow:

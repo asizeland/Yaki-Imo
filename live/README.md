@@ -1,13 +1,18 @@
-# Yaki Imo live-test ISO
+# SoupOS live-test ISO
 
-This is a disposable **NixOS host appliance for testing `pkg`**, not a
-bootable Yaki Imo distribution. The distribution's boot integration is still
+This is a disposable **NixOS host appliance for testing Yakimo's `pkg`**, not a
+bootable SoupOS distribution. The distribution's boot integration is still
 under development. The image carries a compiler, Bubblewrap, a representative
 ports set, and a signed localhost repository so real source builds work
 without external network access in the VM.
 
 The repository uses the project's deterministic **test keys**. Do not publish
 or reuse this image as a trusted distribution.
+
+For the separate self-contained SoupOS installation ISO, see
+`docs/installation-media.md`. Its `yakimo-install` command installs SoupOS from
+the embedded stage 3 archive rather than running this package-manager smoke
+test appliance.
 
 ## Build and boot
 

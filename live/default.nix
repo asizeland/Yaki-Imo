@@ -60,7 +60,7 @@ let
       services.openssh.enable = lib.mkForce false;
       services.getty.autologinUser = lib.mkForce "nixos";
       services.getty.helpLine = lib.mkForce ''
-        Yaki Imo disposable package-manager test host (TEST KEYS ONLY).
+        Yakimo disposable package-manager test host (TEST KEYS ONLY).
         Run 'yakimo-live smoke' to build and verify real packages.
         Run 'yakimo-live shell' for an isolated PKG_ROOT shell.
       '';

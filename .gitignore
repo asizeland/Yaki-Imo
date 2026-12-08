@@ -5,8 +5,12 @@ docs/*
 !docs/developers-manual.md
 !docs/future-items.md
 !docs/test-device-bootstrap.md
+!docs/installation-media.md
 target/
-live/
+live/.build/
+live/.build-output.log
+live/result
+live/result-installer
 /image/*
 sandbox/
 Dockerfile

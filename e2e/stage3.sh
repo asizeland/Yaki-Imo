@@ -52,5 +52,5 @@ do
         exit 1
     fi
 done
-grep -q 'Linux yakimo-dev' "$LOG" || { echo "hostname service did not run" >&2; exit 1; }
+grep -q 'Linux soupos-dev' "$LOG" || { echo "hostname service did not run" >&2; exit 1; }
 printf 'PASS: stage 3 extraction, chroot, kernel installation, and QEMU boot\n'

@@ -1,4 +1,4 @@
-# Yaki Imo (pkg)
+# Yakimo (pkg)
 
 In summary: never quite found a linux distribution which felt natural, ironically 
 FreeBSD achieved that for me, tooling feels coherent, intuitive and natural, but it also
@@ -9,20 +9,20 @@ Largely AI slop at the moment, as my life allows me I will replace this with
 100% human, organic, unadulterated slop. All the ideas, mechanics and features
 are of my own slop.
 
-Yaki Imo is a source-build-only Linux package manager which tries to solve the issues
+Yakimo is a source-build-only Linux package manager which tries to solve the issues
 I have experienced in other distributions. 
 
 ## Where the project stands
 
-The intended goal is a complete distribution. The current state is the
-package manager, not yet the distribution. The machinery the spec
+The intended goal is a complete distribution, **SoupOS**. The current state is
+Yakimo, the package manager, rather than the completed distribution. The machinery the spec
 promises is implemented and exercised end to end — PubGrub resolution
 with optional pseudo-dependencies, signed repositories and pinned sources,
 sandboxed reproducible builds with provenance, atomic store-and-symlink
 activation, generations and undo, dependency-directed provider hints for
 packagers — and it has been proven on real upstream software from glibc to 
 bash, plus repackaged binary blobs like Discord, Steam ... The first bootstrap 
-stage is done: Yaki Imo builds real glibc 2.43 from source on
+stage is done: Yakimo builds real glibc 2.43 from source on
 top of kernel headers and more, installed correctly and working. 
 I am currently progressing in this area, packaging more software 
 to create a live system. Works correctly in containers. 
@@ -42,7 +42,7 @@ are deferred in favor of a local double-build of the critical set (optional).
 or for longer builds, cutting down compilation/installation times.
 
 The number of packages should be fairly easy to increase and in the 
-future maintain due to Yaki-Imo's packaging mechanics. As it offers a debug
+future maintain due to Yakimo's packaging mechanics. As it offers a debug
 shell, warnings for undeclared builds, and watch files which allow easy
 upgrading of package versions.
 

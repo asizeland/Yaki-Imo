@@ -135,7 +135,7 @@ EOF
     echo yes | pkg key trust-root "$REPO/root.json" >/dev/null
     pkg sync
     : >"$WORK/.ready"
-    echo "Yaki Imo test root ready: $ROOT"
+    echo "Yakimo test root ready: $ROOT"
 }
 
 smoke() {

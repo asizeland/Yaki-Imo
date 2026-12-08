@@ -752,7 +752,7 @@ build-system changes. `ports-inc.sh` requires a prior full run and skips its
 clean-room and smoke guarantees.
 
 The `live/` directory is a separate x86_64 NixOS/QEMU appliance for testing in a
-VM, not a Yakimo distribution image. `live/build.sh`, `live/run.sh`, and
+VM, not a SoupOS distribution image. `live/build.sh`, `live/run.sh`, and
 `live/verify.sh` provide build, interactive, and headless-smoke workflows; see
 `live/README.md` before using its scratch-disk options.
 

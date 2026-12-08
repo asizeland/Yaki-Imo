@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the x86_64 Yaki Imo live-test ISO without installing host packages.
+# Build the x86_64 SoupOS live-test ISO without installing host packages.
 set -eu
 
 if [ -z "${YAKIMO_BUILD_INNER:-}" ]; then

@@ -373,9 +373,9 @@ pass "glibc: built from source, loader runs (2.43), no host libgd probe"
 [ "$(stat -c %a "$ROOT/root")" = "700" ] || fail "base-files: /root mode"
 [ "$(stat -c %a "$ROOT/tmp")" = "1777" ] || fail "base-files: /tmp mode"
 [ "$(stat -c %a "$ROOT/var/tmp")" = "1777" ] || fail "base-files: /var/tmp mode"
-[ "$(cat "$ROOT/usr/lib/os-release")" = 'NAME=Yakimo
-ID=yakimo
-PRETTY_NAME="Yakimo Linux"' ] || fail "base-files: os-release identity"
+[ "$(cat "$ROOT/usr/lib/os-release")" = 'NAME=SoupOS
+ID=soupos
+PRETTY_NAME="SoupOS"' ] || fail "base-files: os-release identity"
 BASE_STORE=$(find "$ROOT/usr/lib/pkg/.store" -maxdepth 1 -type d -name 'base-files-*')
 [ "$(readlink "$BASE_STORE/etc/os-release")" = "/usr/lib/os-release" ] \
     || fail "base-files: /etc/os-release"
@@ -383,6 +383,12 @@ BASE_STORE=$(find "$ROOT/usr/lib/pkg/.store" -maxdepth 1 -type d -name 'base-fil
 [ "$(readlink "$BASE_STORE/var/run")" = "/run" ] || fail "base-files: /var/run"
 [ -L "$ROOT/etc/os-release" ] && [ -L "$ROOT/etc/mtab" ] && [ -L "$ROOT/var/run" ] \
     || fail "base-files: compatibility links activated"
+[ "$(readlink "$BASE_STORE/lib/modules")" = "/usr/lib/modules" ] \
+    || fail "base-files: /lib/modules targets /usr/lib/modules"
+[ "$(readlink "$BASE_STORE/lib/firmware")" = "/usr/lib/firmware" ] \
+    || fail "base-files: /lib/firmware targets /usr/lib/firmware"
+[ -L "$ROOT/lib/modules" ] && [ -L "$ROOT/lib/firmware" ] \
+    || fail "base-files: module and firmware links activated"
 grep -q '^root:x:0:0:' "$ROOT/etc/passwd" || fail "base-files: root account"
 grep -q '^messagebus:x:1:1:' "$ROOT/etc/passwd" || fail "base-files: messagebus account"
 grep -q '^wheel:x:10:' "$ROOT/etc/group" || fail "base-files: standard groups"
@@ -597,7 +603,13 @@ pass "gnutls: TLS handshake verified against the packaged CA bundle"
 
 $LOADER "$ROOT/usr/sbin/wpa_supplicant" -v 2>&1 | grep -q "wpa_supplicant v2\.11" \
     || fail "wpa_supplicant runs"
-pass "wpa_supplicant: runs (2.11)"
+[ -f "$ROOT/etc/dbus-1/system.d/wpa_supplicant.conf" ] \
+    || fail "wpa_supplicant D-Bus policy"
+[ -f "$ROOT/usr/share/dbus-1/system-services/fi.w1.wpa_supplicant1.service" ] \
+    || fail "wpa_supplicant D-Bus activation service"
+grep -q 'own="fi.w1.wpa_supplicant1"' "$ROOT/etc/dbus-1/system.d/wpa_supplicant.conf" \
+    || fail "wpa_supplicant may own its D-Bus service"
+pass "wpa_supplicant: runs (2.11), D-Bus policy and activation service installed"
 
 [ "$($LOADER "$ROOT/usr/sbin/NetworkManager" --version)" = "1.50.0" ] \
     || fail "NetworkManager runs"
