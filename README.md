@@ -142,5 +142,4 @@ options arrive as `PKG_OPT_*` variables, and if your binary links
 something you didn't declare, the build fails and names the package
 that provides it.
 
-## Consider supporting the projects which led me to creating this one: Gentoo
-## and FreeBSD are wonderful operating systems/projects and deserve the support.
+## Consider supporting the projects which led me to creating this one: Gentoo and FreeBSD are wonderful operating systems/projects and deserve the support. This project will not accept any dontations until it achieves a full product and until I can personally attest for this project and what it achieves.
