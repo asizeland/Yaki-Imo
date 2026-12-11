@@ -13,7 +13,7 @@ Physical-machine installation remains subject to hardware and firmware testing.
 
 ## Build the ISO
 
-From the main Yakimo checkout:
+From the main yakimo-stage3 checkout:
 
 ```sh
 sh live/build-installer.sh

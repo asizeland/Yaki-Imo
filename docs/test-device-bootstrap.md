@@ -303,12 +303,12 @@ bwrap --unshare-user --ro-bind / / /bin/true
 
 Stop if the Bubblewrap check fails. Do not disable Yakimo's sandbox.
 
-The archive includes its recipe tree at `/var/lib/pkg/recipes`, so no
-`--recipe-tree` argument is needed for the versions in that snapshot. Install
-the kernel and wireless regulatory database:
+The archive includes its recipe tree at `/var/lib/pkg/recipes`. Select that
+snapshot explicitly so package builds do not require a synchronized repository
+manifest. Install the kernel and wireless regulatory database:
 
 ```sh
-pkg install -y linux wireless-regdb
+pkg install -y --recipe-tree /var/lib/pkg/recipes linux wireless-regdb
 ```
 
 The published archive's recipe snapshot predates the Intel Wi-Fi fixes. To use
@@ -518,7 +518,7 @@ curl -fsSI https://github.com >/dev/null
 Exercise the package manager using its installed recipe tree:
 
 ```sh
-pkg install -y tty-solitaire
+pkg install -y --recipe-tree /var/lib/pkg/recipes tty-solitaire
 test -x /usr/bin/ttysolitaire
 pkg history
 pkg undo -y
@@ -621,9 +621,10 @@ nmcli --ask device wifi connect 'YOUR_NETWORK_SSID'
 ```
 
 After scanning and connection work, retest the installation and undo exercise in
-section 12. The corrected `wpa_supplicant` and `base-files` recipes have passed
-clean container checks but still need to be applied to the physical installation.
-The remaining permanent fixes are automatic `iwlmvm` loading, early-boot `/run`
-setup, and Intel graphics firmware. The physical logs specifically reported
-missing `i915/mtl_dmc.bin` and `i915/mtl_guc_70.bin`. `nmtui` also remains
-unavailable until its `newt` and `slang` dependencies are packaged.
+section 12. The fresh local stage3 includes the corrected `wpa_supplicant` and
+`base-files` recipes, user-namespace support, and the previously missing
+`i915/mtl_dmc.bin` and `i915/mtl_guc_70.bin` files. These changes passed QEMU
+checks but still need to be applied to the physical installation. Automatic
+`iwlmvm` loading, early-boot `/run` setup, Wi-Fi, and graphics initialization
+remain physical verification items. `nmtui` also remains unavailable until its
+`newt` and `slang` dependencies are packaged.

@@ -35,15 +35,22 @@ Recent source changes add or correct:
 
 - SoupOS identity in `base-files` and stage3 metadata.
 - `/usr/lib/modules` and `/usr/lib/firmware` compatibility links.
-- Intel Wi-Fi firmware and wireless regulatory data in the stage3 package set.
-- `iwlwifi` and `iwlmvm` kernel modules.
+- Intel Wi-Fi firmware, wireless regulatory data, and Meteor Lake graphics
+  firmware in the stage3 package set.
+- `iwlwifi` and `iwlmvm` kernel modules, plus user-namespace support for
+  Bubblewrap package builds in the installed system.
 - The upstream `wpa_supplicant` D-Bus policy and activation service.
-- Stage3 tests for these payloads and links.
+- The packaged GCC `cc` alias and self-hosted `tty-solitaire` build dependencies.
+- Stage3 tests for these payloads, links, compiler, and kernel options.
 
-Those recipe-level changes passed their focused container checks. **A complete
-fresh stage3 rebuild and QEMU test after all of these changes is still required.**
-The currently published archive predates them. Do not replace the release asset
-until the full build and test pass.
+A fresh local 70-package stage3 archive has passed extraction, package
+installation, and QEMU boot. An extended snapshot-only QEMU run also passed
+early `/run` tmpfs setup, D-Bus and NetworkManager processes, the supplicant
+policy, manual `iwlmvm` loading, firmware payload checks, networking,
+`tty-solitaire` installation and undo, and clean `pkg db check` and `pkg check`
+results. Physical automatic module loading, Wi-Fi, and graphics initialization
+remain unverified. The currently published archive predates the local archive;
+do not replace the release asset without maintainer approval.
 
 `docs/SoupOS_Handbook.odt` are maintainer-managed documents. Do not rewrite or 
 remove them as part of routine development.

@@ -13,11 +13,10 @@ check all three and make any intentional contract change explicit.
 
 ## 1. Build and explore
 
-The workspace uses Rust 2021. `Cargo.toml` declares Rust 1.82, while
-`rust-toolchain.toml` selects `stable`; use a current stable toolchain. In
-particular, `pkg-db/src/lock.rs` documents its use of standard-library file
-locking as requiring Rust 1.89 or newer, so the declared minimum and current
-code should not be assumed to agree.
+The workspace uses Rust 2021. `Cargo.toml` declares Rust 1.89, while
+`rust-toolchain.toml` selects `stable`; use a current stable toolchain. The
+standard-library file locking in `pkg-db/src/lock.rs` requires Rust 1.89 or
+newer.
 
 Common local commands are:
 

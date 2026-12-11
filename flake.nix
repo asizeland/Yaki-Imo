@@ -21,6 +21,9 @@
             qemu
             python3
             cargo
+            rustc
+            rustfmt
+            clippy
             clang
             llvmPackages.bintools
             rustup
