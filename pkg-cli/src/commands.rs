@@ -1682,32 +1682,10 @@ fn cmd_remove(name: &str, recursive: bool, force: bool, assume_yes: bool) -> Pkg
 fn cmd_autoremove(assume_yes: bool) -> PkgResult<()> {
     let _lock = lock_exclusive()?;
     let conn = open_db()?;
-    // Fixpoint: removing one candidate can orphan another (the query is
-    // one-pass by design; the loop here is the driver it documents).
-    let mut doomed: BTreeSet<String> = BTreeSet::new();
-    loop {
-        let candidates = queries::autoremove_candidates(&conn)?;
-        let new: Vec<String> = candidates
-            .into_iter()
-            .map(|p| p.name)
-            .filter(|n| !doomed.contains(n))
-            .collect();
-        if new.is_empty() {
-            break;
-        }
-        // Mark candidates as doomed for the next pass's closure test —
-        // approximated by removing them from the DB only after
-        // confirmation, so iterate against a filtered view instead.
-        doomed.extend(new);
-        // Re-query after simulating removal is not possible without
-        // mutating; bound the loop by the package count.
-        if doomed.len() > 100_000 {
-            break;
-        }
-        // Without DB mutation the query returns the same set forever —
-        // one honest pass plus a note is the correct one-shot behavior.
-        break;
-    }
+    let doomed: BTreeSet<String> = queries::autoremove_candidates(&conn)?
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
     if doomed.is_empty() {
         println!("nothing to autoremove");
         return Ok(());
