@@ -1,5 +1,5 @@
 //! `pkg-core` — the shared type layer at the bottom of the workspace's
-//! dependency graph (SPEC: "pkg-core contracts").
+//! dependency graph.
 //!
 //! Types only, no business logic: identity types ([`package`]:
 //! `Version`, `AbiTag`, `Arch`, `Track`, `PackageId`, `OptTag`,
@@ -9,8 +9,8 @@
 //! `PkgError`, `PkgResult`), and the `PKG_ROOT` test-root path
 //! override ([`paths`]: `root`, `at`).
 //!
-//! Per SPEC, every public module is re-exported flat at the crate root,
-//! so the rest of the workspace writes `pkg_core::Version` rather than
+//! Every public module is re-exported flat at the crate root, so the
+//! rest of the workspace writes `pkg_core::Version` rather than
 //! `pkg_core::package::Version` — and so crate-internal cross-module
 //! imports like `use crate::Version;` (in `r#virtual`) resolve through
 //! these same re-exports.

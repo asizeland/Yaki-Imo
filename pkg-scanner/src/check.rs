@@ -22,13 +22,10 @@
 //!   reported as their own finding kind so `pkg check` output can say
 //!   "cannot determine" instead of implying a clean bill of health.
 //!
-//! # SPEC deviation (documented)
+//! # Crate boundary
 //!
-//! SPEC's signature is `check_system(conn, store_roots) ->
-//! Vec<CheckFinding>`, but pkg-scanner's dependency pins (pkg-core,
-//! goblin, sha2) exclude pkg-db — this crate cannot name
-//! `rusqlite::Connection`. The caller (pkg-cli) therefore runs pkg-db's
-//! `list_installed_packages` itself and passes the result in as
+//! pkg-scanner deliberately does not depend on pkg-db. The caller
+//! (pkg-cli) runs `list_installed_packages` and passes the result in as
 //! [`InstalledPackage`]s; the store root is implicit in each package's
 //! `store_dir`. This keeps the DB query and the scanning on opposite
 //! sides of the crate boundary, and it makes the DB-unreachable

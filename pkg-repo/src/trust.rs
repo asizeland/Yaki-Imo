@@ -385,9 +385,8 @@ pub struct IndexBundle {
 
 /// Trust-chain verification failures. Richer than `PkgError`'s variants
 /// need to be; converts into `PkgError::Parse` at the workspace
-/// boundary with a `trust:` prefix so messages stay greppable. (A
-/// dedicated `PkgError::Trust` variant would be the cleaner end-state,
-/// but SPEC freezes error.rs at v3 — "Add NOTHING".)
+/// boundary with a `trust:` prefix so messages stay greppable. A
+/// dedicated `PkgError::Trust` variant would be a cleaner end-state.
 #[derive(Debug)]
 pub enum TrustError {
     /// A document didn't parse or a key/signature wasn't valid hex.

@@ -1,8 +1,7 @@
 //! pkg-repo: repository trust chain, index sync, recipe manifests, and
-//! source fetching (SPEC.md "pkg-repo"; v11 §10.5–10.6, v12 §2, v14 §4).
+//! source fetching.
 //!
-//! Flat re-exports per SPEC: every public item is available at the
-//! crate root.
+//! Public items are re-exported at the crate root.
 
 pub mod fetch;
 pub mod recipe_manifest;

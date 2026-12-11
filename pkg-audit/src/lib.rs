@@ -1,8 +1,6 @@
-//! pkg-audit: `pkg audit` machinery (SPEC.md "pkg-audit"; v11 §10.4,
-//! §16.1, §16.4–16.5; v13 §7; v14 §4).
+//! pkg-audit: advisory, deleted-inode, and supply-chain diagnostics.
 //!
-//! Flat re-exports per SPEC: every public item is available at the
-//! crate root.
+//! Public items are re-exported at the crate root.
 
 pub mod advisories;
 pub mod inode_scan;

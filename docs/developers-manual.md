@@ -6,7 +6,7 @@ installation. Start with `../README.md` for project scope, `user-guide.md` for
 command and recipe usage, and `technical-manual.md` for detailed runtime
 semantics and known limitations.
 
-`SPEC.md` in this directory is the workspace's interface contract and target design. The Rust
+`pkg-spec-v15-consolidated.md` in this directory is the workspace's interface contract and target design. The Rust
 code is the authority for what currently works; the consolidated specification
 and comments sometimes describe later milestones. When changing behavior,
 check all three and make any intentional contract change explicit.
@@ -226,7 +226,7 @@ These are default paths; most package-state paths pass through
 | `/var/lib/pkg/envs/<name>/` | Named-environment manifest, lock, and symlink tree |
 
 `pkg-db/src/schema.rs` is the schema authority. `SCHEMA_VERSION` is currently
-3, and `init_schema` creates or migrates the database. The main tables are:
+4, and `init_schema` creates or migrates the database. The main tables are:
 
 - `packages`, `dependencies`, `package_options`: installed identities,
   concrete resolved edges, and option assignments;
@@ -235,7 +235,8 @@ These are default paths; most package-state paths pass through
 - `provenance`, `build_history`, `link_interface`: supply-chain inputs, ETA
   history, and measured library interfaces;
 - `files`, `virtual_providers`, `alternative_prefs`, `conffile_state`,
-  `glibc_pending`: additional installed-system and configuration state.
+  `glibc_pending`: additional installed-system and configuration state;
+- `hook_failures`: outstanding typed-hook operations and their retry state.
 
 A table's existence does not prove that every activation path populates it.
 For example, the current core activation path chiefly maintains package rows,
@@ -806,6 +807,6 @@ are not portable abstractions.
 5. **For recipe work, iterate then start clean.** Use `ports-inc.sh` only after
    a full ports run, force with `+name` when recipe/build-system edits need a
    rebuild, and finish with the appropriate real e2e test.
-6. **Update docs with behavior.** Keep `SPEC.md`, this navigation guide,
+6. **Update docs with behavior.** Keep `pkg-spec-v15-consolidated.md`, this navigation guide,
    `docs/technical-manual.md`, `user-guide.md`, and `ports/README.md` aligned
    with the actual implementation and clearly label unfinished target features.

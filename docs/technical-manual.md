@@ -249,6 +249,20 @@ The generated environment supplies:
 
 The sandbox is not yet a complete syscall confinement system. No seccomp-BPF program or per-phase timeout is currently installed. Also, when `pkg` runs as root, the namespace's unprivileged inner UID maps to the invoking host UID unless external subuid machinery is used; the mount restrictions and `no_new_privs` are the compensating controls.
 
+#### Custom sandbox profiles
+
+Built-in `Build`, `Fetch`, `Hook`, and `KernelModule` profiles are hardcoded security policy; their names resolve without reading the filesystem. Additional profiles can be placed in `/usr/lib/pkg/sandbox/*.profile`. The file stem becomes the profile name. A profile uses this deliberately restricted format:
+
+```toml
+version = "3"                  # optional
+bind_ro = ["/usr", "/lib"]
+bind_rw = ["/var/cache/foo"]
+net = false
+env_allow = ["PATH", "LANG"]
+```
+
+Only single-line `key = value` assignments, double-quoted strings, booleans, string arrays, comments, and blank lines are accepted. Unknown keys and malformed input are hard parse errors rather than reasons to fall back to a more permissive profile. Custom profiles receive the per-invocation scratch directory read-write in addition to their declared `bind_rw` paths. Profile names and optional versions can be recorded in provenance so later audits can identify the policy used for a build.
+
 ### 2.9 Tree normalization and post-build verification
 
 After install, before staging, Yakimo normalizes the output tree:
@@ -475,7 +489,7 @@ The restrictions are intentional:
 
 - no out-of-order undo;
 - no `undo --package`; use `pkg install name=<old-version>` followed by an appropriate pin for a resolver-checked downgrade;
-- no undo across DB schema versions;
+- no undo across incompatible DB schema versions; the additive v3-to-v4 migration is explicitly compatible;
 - no glibc identity change through symlink undo—glibc uses its anchor recovery path;
 - `/etc` and migrated application data are not reverted;
 - pins are not edited, though violations after restore produce warnings;
@@ -493,7 +507,23 @@ Undo is recovery from a successfully installed but unwanted package state. It is
 
 `pkg db regenerate` scans for store identities absent from the DB and inserts missing package rows transactionally. Recovered rows default to source track, the current timestamp, and non-explicit status. It is a reconciliation aid, not a complete restore of all package metadata: dependency edges, full option rows, provenance, and generation history are not reconstructed from directory names. History is explicitly not recoverable from the store.
 
-The schema supports additional tables for files, virtual providers, alternative preferences, configuration state, and option assignments. Their presence does not imply that every current activation path populates them. In particular, the current core path chiefly maintains installed package rows, dependency edges, generations, build history, provenance, and link-interface measurements.
+The current schema version is **4**. Migration from v1/v2 to v3 rebuilds the `packages` and `dependencies` tables to add option identity and three dependency kinds. Migration from v3 to v4 is additive: it introduces `hook_failures` without invalidating compatible generation package sets. `pkg-db/src/schema.rs` remains the DDL authority; this is the compact map of its principal records:
+
+| Table | Main recorded fields |
+|---|---|
+| `packages` | Name, version, ABI and option tags, architecture, track, installation time, explicitness |
+| `dependencies` | Package and dependency IDs, plus `link`, `runtime`, or `build` kind |
+| `package_options` | Package ID, option name, boolean value, ABI-affecting flag |
+| `generations` | Time, command, operation kind, optional undo target and cascade ID, schema version |
+| `generation_packages` | Complete package identities and explicitness for one generation |
+| `provenance` | Recipe commit, source hashes, index version, attestations, build host and builder, timestamps, self-reproducibility result |
+| `build_history` | Package identity, option-set hash, duration, success, start time, cache hit rate, peak RSS, host parallelism |
+| `link_interface` | Package ID, soname, symbol versions, header fingerprint, combined interface hash |
+| `hook_failures` | Operation, first/last failure time, attempts, log path, bounded error summary |
+| `files`, `virtual_providers`, `alternative_prefs`, `conffile_state` | Installed paths, virtual-provider edges, provider preferences, original configuration hashes |
+| `glibc_pending` | Protocol, target version, staged/applier hashes, creation time |
+
+A table's existence does not imply that every current activation path populates it. In particular, the current core path chiefly maintains installed package rows, dependency edges, generations, build history, provenance, and link-interface measurements.
 
 ## 9. glibc's separate update machinery
 
@@ -534,3 +564,23 @@ The principal deferred or incomplete mechanisms called out in this manual are:
 - DKMS per-kernel dependency records, signing, initramfs integration, and lifecycle cleanup.
 
 These boundaries matter when reading the consolidated specification: its pipeline describes the target system, while this manual distinguishes the code paths that currently perform the work from the mechanisms still awaiting implementation.
+
+### 10.1 Deferred operational policies
+
+The older design proposals also contained operational policy that was not incorporated into the consolidated specification. The following ideas are preserved for future evaluation; none is a description of working behavior.
+
+**Background and idle cascades.** One proposal used an upfront committed plan, a `pkg-buildd` supervisor, completion state, attach/cancel commands, and scheduling for large or expensive cascades. Candidate triggers were more than 50 packages or one estimated hour, with nightly execution and battery, fullscreen, and load guards. The current implementation only writes pending package names and schedule files, as section 2.5 explains. A future design must define exact plan persistence and resume semantics and decide whether a single-shot supervisor can provide the desired behavior without introducing a permanent daemon.
+
+**Repository governance and incident response.** Cryptographic roles alone do not define repository administration. A production policy still needs decisions about reviewer independence by organization and key-custody domain, an append-only public attestation log, and the number of committer attestations required for non-critical packages. Candidate repository controls include commit ACLs, disabled force-pushes, a signing CI job as the only recipe-manifest writer, and regeneration from tagged Git state rather than a maintainer's working tree. Emergency procedures should cover key revocation, removal or flagging of affected index entries, blocking supply-chain advisories, and auditing installed artifacts whose recipe commits or source hashes were later implicated.
+
+**Option recovery and variant CI.** Store manifests should eventually retain the complete option assignment so database regeneration can reconstruct `package_options`; current regeneration does not recover those rows. Repository CI could compare default and all-on variant outputs to catch an option incorrectly marked `abi_affecting = false`, in addition to checking that declared option dependencies are actually consumed. A soft recipe-lint guideline of roughly six or fewer options per package may restrain option-space growth, but it is not a package-manager rule.
+
+**Build analytics and scheduler refinement.** Possible local-only diagnostics include wall-versus-CPU time, failed-phase recording, notices for packages exceeding five times their median or cascades exceeding one and a half times their prediction, detailed per-build inspection, and periodic refitting of scheduler estimates. These uses of build history remain unimplemented. Any such data stays on the local machine; no telemetry upload is implied.
+
+**Additional hardening and migration UX.** Candidate fetch hardening includes optional SPKI pinning for canonical origins. Candidate sandbox syscall rules include denying `pivot_root` and `kexec_load`; these are not substitutes for the currently absent seccomp-BPF implementation. For an incompatible future schema migration, the CLI should list generations that become non-restorable while retaining them as history. This does not apply to the compatible additive v3-to-v4 migration.
+
+### 10.2 Rejected alternatives worth remembering
+
+- **Environment inheritance, activation scripts, and shell hooks.** These recreate much of the complexity of profile-based environments. The intended model remains a flat environment with explicit path precedence, even though the current environment implementation is incomplete.
+- **Whole-database or WAL before-images for undo.** These duplicate integrity machinery and snapshot unrelated mutable state such as pins, alternatives, and advisory caches. Derived package-set generations record only the state that package undo is meant to restore.
+- **Incremental reuse of canonical build trees after failure.** Ordinary builds always start from fresh scratch. Incremental work is confined to explicitly non-canonical debug-shell workspaces and must be validated afterward by a pristine build.

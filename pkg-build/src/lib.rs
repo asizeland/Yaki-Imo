@@ -1,6 +1,5 @@
 //! pkg-build — source-build orchestration: artifact cache, recipes,
-//! parallel execution, rebuild cascades, staging, glibc handling
-//! (SPEC.md: "pkg-build").
+//! parallel execution, rebuild cascades, staging, and glibc handling.
 //!
 //! ## v1 changes
 //!

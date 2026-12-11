@@ -18,7 +18,7 @@ edition = "2021"
 rust-version = "1.82"
 license = "BSD-3-Clause"
 
-# Dependency pins per SPEC.md "Crate layout & dependency pins".
+# Shared dependency versions used by workspace members.
 [workspace.dependencies]
 serde = "1"
 serde_derive = "1"
@@ -38,8 +38,7 @@ zstd = "0.13"
 libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 
-# musl-static release profile (SPEC §17; mirrored in pkg-init/pkg-cli
-# manifests as notes — profiles only take effect at the workspace root).
+# musl-static release profile; profiles only take effect at the workspace root.
 [profile.release]
 panic = "abort"
 lto = true

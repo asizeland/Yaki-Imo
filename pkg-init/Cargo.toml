@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 description = "glibc-apply: musl-static, std-only atomic glibc swapper run from initramfs"
 
-# NOTE: NO dependencies — std-only, musl-static (SPEC: pkg-init).
+# NOTE: NO dependencies — std-only, musl-static.
 
 # Release profile notes for musl-static builds (panic abort, lto,
 # codegen-units=1, strip). Profiles only take effect at the workspace
