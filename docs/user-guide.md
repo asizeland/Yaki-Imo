@@ -1252,8 +1252,10 @@ git diff
 
 For each outdated watched recipe, `--apply` downloads the archive named by
 `url_template`, calculates its SHA-256, and updates the exact version and
-source pin in `pkg-meta.toml` or legacy `source.toml`. The script checks the
-whole tree and may change several recipes. There is currently no per-package
+source pin in `pkg-meta.toml` or legacy `source.toml`. It also rewrites exact
+occurrences of the old version in `[scripts]` and `[dkms] version`, and
+refuses recipes with multiple `[[source]]` pins. The script checks the whole
+tree and may change several recipes. There is currently no per-package
 filter, so stage only the changes you intend to keep.
 
 A newly calculated hash proves that future downloads must match the archive
@@ -1264,8 +1266,9 @@ checksum failure disappear.
 
 Some updates need manual work: changed archive layouts may require a new
 `source_dir`; new libraries need dependency declarations; and changed build
-options may need recipe edits. Recipes with no suitable watch rule must be
-updated by hand using the same version-and-hash process.
+options may need recipe edits. Recipes with no suitable watch rule (such as
+concatenated version URLs, vendor blobs, or non-numeric version suffixes)
+must be updated by hand using the same version-and-hash process.
 
 #### Test, review, and publish
 
