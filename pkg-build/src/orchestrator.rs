@@ -1015,6 +1015,7 @@ fn ready_is_impossible(plan: &BuildPlan, states: &BTreeMap<String, NodeState>) -
 /// Spawns a build worker. The worker never touches the DB — this runs
 /// on the scheduler thread, so the gate's dependency resolution (a DB
 /// read) happens here, before the spawn.
+#[allow(clippy::too_many_arguments)]
 fn spawn_worker(
     conn: &Connection,
     tx: &std::sync::mpsc::Sender<WorkerDone>,
@@ -1570,12 +1571,12 @@ fn handle_worker_done(
                         .ok()
                         .and_then(|d| measure_package_interface(d));
                     match measured {
-                        Some(new_hash) => {
-                            if node.consumed_hash_at_plan.as_deref() == Some(new_hash.as_str()) {
-                                iface_unchanged.insert(done.name.clone());
-                            }
+                        Some(new_hash)
+                            if node.consumed_hash_at_plan.as_deref() == Some(new_hash.as_str()) =>
+                        {
+                            iface_unchanged.insert(done.name.clone());
                         }
-                        None => {
+                        _ => {
                             // No measurable interface (or scan failure):
                             // treat as changed — uncertainty always
                             // widens the cascade (§7.7.3).

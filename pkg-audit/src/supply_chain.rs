@@ -214,6 +214,7 @@ fn table_exists(conn: &Connection, name: &str) -> PkgResult<bool> {
 /// exist (pre-v14 DB), returns one row per installed package with all
 /// provenance fields `None` — the per-package warning path, not an
 /// error.
+#[allow(clippy::type_complexity)]
 pub fn provenance_rows(conn: &Connection) -> PkgResult<Vec<ProvenanceRecord>> {
     let installed = list_installed_packages(conn)?;
     if !table_exists(conn, "provenance")? {

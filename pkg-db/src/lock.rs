@@ -179,6 +179,7 @@ impl Drop for ExclusiveGuard {
     }
 }
 
+#[allow(clippy::suspicious_open_options)]
 fn open_lock_file(path: &Path) -> PkgResult<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

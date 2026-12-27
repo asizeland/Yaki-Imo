@@ -115,12 +115,12 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Decode lowercase/uppercase hex; `Err` on odd length or non-hex digit.
 pub fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(format!("odd-length hex string ({} chars)", s.len()));
     }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]).ok_or_else(|| format!("invalid hex byte '{}'", s))?;
         let lo = hex_nibble(pair[1]).ok_or_else(|| format!("invalid hex byte '{}'", s))?;
         out.push((hi << 4) | lo);

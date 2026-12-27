@@ -551,7 +551,7 @@ impl ActivationSet {
     /// list.
     pub fn missing_store_dirs(&self, store_roots: &[PathBuf]) -> Vec<PathBuf> {
         let mut missing = Vec::new();
-        for (_, (identity, _)) in &self.members {
+        for (identity, _) in self.members.values() {
             let dir_name = identity.store_dir_name();
             let exists = store_roots.iter().any(|root| root.join(&dir_name).is_dir());
             if !exists {
@@ -640,7 +640,7 @@ fn regenerate_ld_so_cache() {
     }
     let mut cmd = std::process::Command::new(&ldconfig);
     if root != Path::new("/") {
-        cmd.arg("-r").arg(&*root);
+        cmd.arg("-r").arg(root);
     }
     match cmd.status() {
         Ok(s) if s.success() => {}

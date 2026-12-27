@@ -85,6 +85,7 @@ pub type EffectiveConstraints = HashMap<String, VersionConstraint>;
 /// In-memory catalog of known (name, version) pairs and their plain
 /// package dependencies, backing `pubgrub`'s `OfflineDependencyProvider`.
 #[derive(Debug, Default)]
+#[allow(clippy::type_complexity)]
 pub struct Catalog {
     /// Everything registered so far, in raw form. `add_package_version`
     /// used to push data straight into the provider and forget it, which
@@ -269,6 +270,7 @@ impl std::error::Error for ResolveError {}
 /// On failure the returned [`ResolveError`] carries the derivation tree
 /// from whichever pass actually failed (the uncapped pass, when both
 /// fail — it explains the real conflict, not the self-imposed cap).
+#[allow(clippy::result_large_err)]
 pub fn resolve_with_constraints(
     catalog: &Catalog,
     root_name: &str,
@@ -295,11 +297,7 @@ pub fn resolve_with_constraints(
                 // No bias was applied; the failure is already final.
                 return Err(first_error);
             }
-            match solve(false) {
-                Ok(selected) => selected,
-                // The uncapped failure is the truthful explanation.
-                Err(uncapped_error) => return Err(uncapped_error),
-            }
+            solve(false)?
         }
     };
 

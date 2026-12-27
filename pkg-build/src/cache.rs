@@ -577,7 +577,7 @@ fn unpack_tar_zst(artifact: &Path, dest_dir: &Path) -> PkgResult<()> {
         }
     }
     // Apply restrictive modes only after their children have been unpacked.
-    directory_modes.sort_by(|a, b| b.0.components().count().cmp(&a.0.components().count()));
+    directory_modes.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
     for (path, mode) in directory_modes {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(PkgError::Io)?;
     }

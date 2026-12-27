@@ -177,7 +177,7 @@ fn walk(
     // every step of the walk was pure waste.
     let dependents = reverse_deps.get(current);
 
-    if explicit || dependents.map_or(true, |deps| deps.is_empty()) {
+    if explicit || dependents.is_none_or(|deps| deps.is_empty()) {
         chains.push(path.clone());
     } else if let Some(dependents) = dependents {
         for dependent in dependents {

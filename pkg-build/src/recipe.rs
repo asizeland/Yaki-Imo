@@ -355,14 +355,11 @@ pub fn build_env(ctx: &BuildContext, recipe: &Recipe) -> PkgResult<Vec<(String, 
     // contract unless its recipe visibly says otherwise.
     env.push(("CFLAGS".into(), ctx.opt_level.cflags().to_string()));
     env.push(("CXXFLAGS".into(), ctx.opt_level.cflags().to_string()));
-    match (&ctx.compiler_wrapper, recipe.manifest.compiler_cache) {
-        (Some(wrapper), true) => {
-            env.push(("CC".into(), format!("{wrapper} cc")));
-            env.push(("CXX".into(), format!("{wrapper} c++")));
-        }
+    if let (Some(wrapper), true) = (&ctx.compiler_wrapper, recipe.manifest.compiler_cache) {
+        env.push(("CC".into(), format!("{wrapper} cc")));
+        env.push(("CXX".into(), format!("{wrapper} c++")));
         // compiler_cache = false is a recipe-author opt-out (Issue
         // 4.3.1), never user-facing: no wrapper is exported.
-        _ => {}
     }
     Ok(env)
 }

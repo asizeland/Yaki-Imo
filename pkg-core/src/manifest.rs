@@ -68,6 +68,8 @@
 //!   mere presence signals a DKMS package (see `RawManifest::dkms`). Docs
 //!   now consistently describe the `[dkms]` table.
 
+#![allow(clippy::doc_lazy_continuation)]
+
 //! `pkg-meta.toml` parsing (§4.1–§4.2).
 //!
 //! This is the file that ties the rest of `pkg-core` together: a
@@ -181,18 +183,13 @@ pub struct DkmsInfo {
 /// schema-v4 applies to its own `dependencies.kind` column — this enum is
 /// the single source of truth for that vocabulary, the same way `Track`
 /// (package.rs) is for the `track` column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DependencyKind {
+    #[default]
     Link,
     Runtime,
     Build,
-}
-
-impl Default for DependencyKind {
-    fn default() -> Self {
-        DependencyKind::Link
-    }
 }
 
 impl fmt::Display for DependencyKind {

@@ -1,3 +1,5 @@
+#![allow(clippy::doc_lazy_continuation, clippy::doc_overindented_list_items)]
+
 //! glibc-apply — atomic glibc swapper run from the initramfs (spec v13).
 //!
 //! This binary is part of the **pkg-init** crate and builds as a
@@ -137,6 +139,7 @@ fn main() -> ExitCode {
 
 /// Normal path (spec v13 §2-§5, §7): verify, then atomically exchange
 /// anchor <-> staged so the staged tree becomes the active glibc.
+#[allow(clippy::print_literal)]
 fn run_apply() -> ExitCode {
     // 1. Common path first: no flag => nothing to do. Must be instant —
     //    this runs on EVERY boot.
@@ -918,7 +921,7 @@ mod tests {
         for text in [
             format!("target = 2.40\nmanifest_sha256 = {digest}\ncreated = 2024-07-03T09:46:40Z\n"),
             format!("protocol = 1\nmanifest_sha256 = {digest}\ncreated = 2024-07-03T09:46:40Z\n"),
-            format!("protocol = 1\ntarget = 2.40\ncreated = 2024-07-03T09:46:40Z\n"),
+            "protocol = 1\ntarget = 2.40\ncreated = 2024-07-03T09:46:40Z\n".to_string(),
             format!("protocol = 1\ntarget = 2.40\nmanifest_sha256 = {digest}\n"),
         ] {
             let (dir, p) = write_flag(&text);

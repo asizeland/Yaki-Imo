@@ -535,8 +535,8 @@ mod tests {
     fn link_interface_hash_changes_with_header_fp_or_version_set() {
         let a = li("liba.so.1", &["A_1"]);
         assert_ne!(
-            link_interface_hash(&[a.clone()], "fp1"),
-            link_interface_hash(&[a.clone()], "fp2"),
+            link_interface_hash(std::slice::from_ref(&a), "fp1"),
+            link_interface_hash(std::slice::from_ref(&a), "fp2"),
             "the header fingerprint is part of the hashed content"
         );
         let a_extended = li("liba.so.1", &["A_1", "A_2"]);
@@ -695,7 +695,9 @@ mod tests {
         std::fs::write(&garbage, b"not an archive at all").unwrap();
 
         // A missing artifact yields nothing rather than erroring.
-        assert!(detect_static_consumption(&missing_artifact, &[garbage.clone()]).is_empty());
+        assert!(
+            detect_static_consumption(&missing_artifact, std::slice::from_ref(&garbage)).is_empty()
+        );
 
         let binary_path = dir.path().join("hello");
         compile_c("int main(){return 0;}", &binary_path);

@@ -121,7 +121,7 @@ fn parse_option_config_named(text: &str, source: &str) -> PkgResult<(OptionConfi
                         PkgError::Parse(format!("{source}: [package.{pkg}] must be a table"))
                     })?;
                     let entries = bool_map(entries, &format!("package.{pkg}"))?;
-                    for (k, _) in &entries {
+                    for k in entries.keys() {
                         out.origins
                             .insert(format!("package.{pkg}.{k}"), source.to_string());
                     }

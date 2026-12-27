@@ -1,3 +1,5 @@
+#![allow(clippy::doc_lazy_continuation)]
+
 //! ## v1 changes
 //!
 //! - Initial implementation (SPEC: pkg-scanner check.rs; v12 §9; the

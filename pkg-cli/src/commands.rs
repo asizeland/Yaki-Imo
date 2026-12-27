@@ -539,6 +539,7 @@ fn installed_versions(conn: &Connection) -> PkgResult<HashMap<String, Version>> 
 /// How many compile jobs this invocation may use: `--jobs` (strongest)
 /// > `[build] jobs` in config.toml > the machine's core count
 /// (Issue 4.2.1's "sched_tokens = ncpu (configurable)").
+#[allow(clippy::doc_lazy_continuation)]
 fn effective_jobs(cli_jobs: Option<u32>) -> PkgResult<u32> {
     if cli_jobs == Some(0) {
         return Err(PkgError::Parse("--jobs must be ≥ 1".into()));
@@ -1036,7 +1037,7 @@ fn run_transaction(kind: &str, specs: Vec<String>, flags: &TransactionFlags) -> 
         }
         let (wall, compile) = orchestrator::plan_eta(&plan, &etas);
         let mut largest: Vec<(String, Duration)> = etas.into_iter().collect();
-        largest.sort_by(|a, b| b.1.cmp(&a.1));
+        largest.sort_by_key(|a| std::cmp::Reverse(a.1));
         let preview = DryRunPlan {
             direct: direct
                 .iter()
@@ -1067,12 +1068,13 @@ fn run_transaction(kind: &str, specs: Vec<String>, flags: &TransactionFlags) -> 
         if cascade_touches_security(&cascade_names)
             && flags.defer_security.as_deref() != Some("I-understand")
         {
-            return Err(PkgError::Gate(format!(
+            return Err(PkgError::Gate(
                 "this cascade touches packages with open security advisories; \
                  refusing to defer it.\nRebuild now (drop --skip-rebuilds), or \
                  explicitly accept the exposure with \
                  `--defer-security=I-understand`."
-            )));
+                    .to_string(),
+            ));
         }
         eprintln!(
             "deferred: {} rebuilds (schedule: pkg cascade --at 03:00)",
@@ -3732,7 +3734,7 @@ fn single_package_setup(
         }
     };
     let selections = options::effective_selections(
-        &[name.clone()],
+        std::slice::from_ref(&name),
         &manifest_lookup,
         &option_config,
         &cli_opts,

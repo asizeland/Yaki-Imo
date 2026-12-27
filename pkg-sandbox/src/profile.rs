@@ -1,3 +1,5 @@
+#![allow(clippy::doc_lazy_continuation)]
+
 //! ## v1 changes
 //!
 //! - Initial implementation (SPEC: pkg-sandbox; design doc Issue 3.4,

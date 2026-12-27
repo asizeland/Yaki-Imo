@@ -173,6 +173,7 @@ impl PackageGraph {
 /// call, and `next_synthetic_id` in particular would be misleading as
 /// persistent `PackageGraph` state — it's a counter scoped to a single
 /// translation pass, not something meaningful to inspect afterward.
+#[allow(clippy::type_complexity)]
 struct Materializer<'a> {
     providers: &'a HashMap<VirtualName, BTreeSet<String>>,
     preferred_providers: &'a BTreeMap<String, String>,
@@ -340,6 +341,7 @@ impl ResolvedGraph {
     /// can't be named in a pin file or profile — which is exactly what
     /// we want, since constraining a synthetic version would be
     /// constraining solver bookkeeping, not a package.
+    #[allow(clippy::result_large_err)]
     pub fn resolve_with_constraints(
         &self,
         root_name: &str,

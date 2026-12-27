@@ -1,3 +1,5 @@
+#![allow(clippy::doc_lazy_continuation)]
+
 //! ## v3 changes
 //!
 //! - [SPEC v13 §4] New variant `GlibcPending { required, pending_target }`:
@@ -257,7 +259,7 @@ mod tests {
         // importantly not with 1 (resolution failure), which the old
         // `_ => 1` fallback collided with.
         for err in [
-            PkgError::Io(io::Error::new(io::ErrorKind::Other, "boom")),
+            PkgError::Io(io::Error::other("boom")),
             PkgError::Parse("x".into()),
             PkgError::NotFound("x".into()),
             PkgError::Locked {

@@ -811,7 +811,7 @@ mod tests {
             installed_explicitly: false,
         };
 
-        let ids = regenerate_orphans(&mut conn, &[orphan.clone()], &defaults).unwrap();
+        let ids = regenerate_orphans(&mut conn, std::slice::from_ref(&orphan), &defaults).unwrap();
         assert_eq!(ids.len(), 1);
 
         let row = crate::get_package_by_id(&conn, ids[0]).unwrap().unwrap();
