@@ -1138,13 +1138,7 @@ fn run_transaction(kind: &str, specs: Vec<String>, flags: &TransactionFlags) -> 
     if effective_plan.nodes.contains_key("glibc") {
         if let (Some(old), Some(new)) = (installed.get("glibc"), selected.get("glibc")) {
             if old != new {
-                handle_glibc_update(
-                    &conn,
-                    options::selection_of(&selections, "glibc"),
-                    old,
-                    new,
-                    flags.assume_yes,
-                )?;
+                handle_glibc_update(&conn, old, new, flags.assume_yes)?;
             }
         }
     }
@@ -1213,34 +1207,48 @@ fn enforce_glibc_pending_gate(
 /// an `-rN` patch suffix is a category-1 security patch applied inline
 /// to the live anchor; a different release core is a major bump staged
 /// for the boot-time `glibc-apply` swap.
+fn resolved_glibc_store_tree(conn: &Connection, store_roots: &[PathBuf]) -> PkgResult<PathBuf> {
+    let row = queries::list_installed_packages(conn)?
+        .into_iter()
+        .find(|row| row.name == "glibc")
+        .ok_or_else(|| {
+            PkgError::NotFound("no installed glibc row after glibc transaction".into())
+        })?;
+    let identity = Identity {
+        name: row.name,
+        version: row.version,
+        abi_tag: row.abi_tag,
+        opt_tag: row
+            .opt_tag
+            .parse()
+            .map_err(|e| PkgError::Parse(format!("bad glibc opt_tag in packages row: {e}")))?,
+        arch: row.arch,
+    };
+    let root = staging::store_root_for(identity.arch, store_roots)?;
+    Ok(root.join(identity.store_dir_name()))
+}
+
 fn handle_glibc_update(
     conn: &Connection,
-    selection: &BTreeMap<String, bool>,
     old_version: &Version,
     new_version: &Version,
     assume_yes: bool,
 ) -> PkgResult<()> {
-    let recipe = load_recipe("glibc")?;
-    let abi_tag = compute_abi_tag(conn, &recipe.manifest, selection)?;
-    let opt_tag = recipe
-        .manifest
-        .opt_tag(&recipe.manifest.filter_selection(selection))
-        .map_err(PkgError::from)?;
-    let identity = Identity {
-        name: "glibc".to_string(),
-        version: new_version.clone(),
-        abi_tag,
-        opt_tag,
-        arch: Arch::Amd64,
-    };
-    let new_tree = store_roots()[0].join(identity.store_dir_name());
+    let anchor = at(pkg_db::integrity::GLIBC_ANCHOR_DIR);
+    if !anchor.is_dir() {
+        println!(
+            "glibc {new_version} applied via store-symlink activation \
+             (no glibc-anchor layout; active immediately without boot staging)"
+        );
+        return Ok(());
+    }
+    let new_tree = resolved_glibc_store_tree(conn, &store_roots())?;
     if !new_tree.is_dir() {
         return Err(PkgError::NotFound(format!(
             "built glibc tree {} not found",
             new_tree.display()
         )));
     }
-    let anchor = at(pkg_db::integrity::GLIBC_ANCHOR_DIR);
     let mut confirm_fn = |prompt: &str| confirm(prompt, assume_yes);
     if old_version.same_release_core(new_version) {
         let files = category1_patch_files(&new_tree, &anchor)?;
@@ -1264,13 +1272,19 @@ fn handle_glibc_update(
             fs::remove_dir_all(&tmp).map_err(PkgError::Io)?;
         }
         copy_tree(&new_tree, &tmp)?;
-        let outcome = pkg_build::glibc::stage_major_bump(
+        let outcome = match pkg_build::glibc::stage_major_bump(
             conn,
             &tmp,
             new_version,
             &at(GLIBC_APPLY_BIN),
             &mut confirm_fn,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+        };
         if let Some(discarded) = outcome.replaced_previous {
             println!(
                 "note: previously staged glibc {discarded} was discarded \
@@ -4360,5 +4374,42 @@ mod tests {
             assert_eq!(selected.get("hello"), Some(&"2".parse().unwrap()));
         }
         fs::remove_dir_all(base).unwrap();
+    }
+
+    fn glibc_identity_test_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::init_schema(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn resolved_glibc_store_tree_uses_installed_row_identity() {
+        let conn = glibc_identity_test_db();
+        let pkg_id = pkg_core::PackageId {
+            name: "glibc".to_string(),
+            version: "2.44".parse().unwrap(),
+            abi_tag: AbiTag(0x1234abcd),
+            arch: Arch::Amd64,
+        };
+        queries::insert_package_with_opt_tag(&conn, &pkg_id, "deadbeef", Track::Source, 1, true)
+            .unwrap();
+        let expected = Identity {
+            name: "glibc".to_string(),
+            version: "2.44".parse().unwrap(),
+            abi_tag: AbiTag(0x1234abcd),
+            opt_tag: OptTag("deadbeef".to_string()),
+            arch: Arch::Amd64,
+        };
+        let store_root = PathBuf::from("/test-store-root");
+        let resolved = resolved_glibc_store_tree(&conn, std::slice::from_ref(&store_root)).unwrap();
+        assert_eq!(resolved, store_root.join(expected.store_dir_name()));
+    }
+
+    #[test]
+    fn resolved_glibc_store_tree_errors_without_installed_row() {
+        let conn = glibc_identity_test_db();
+        let store_root = PathBuf::from("/test-store-root");
+        let err = resolved_glibc_store_tree(&conn, &[store_root]).unwrap_err();
+        assert!(matches!(err, PkgError::NotFound(_)));
     }
 }

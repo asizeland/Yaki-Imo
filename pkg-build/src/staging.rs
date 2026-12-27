@@ -975,15 +975,17 @@ pub fn pre_transaction_gen(gens: &[GenerationRow], t: i64) -> i64 {
 ///    (`pkg undo` × k) named.
 /// 2. **Schema version (§5.8):** package-set semantics must be compatible;
 ///    the additive v3→v4 hook-state migration explicitly preserves undo.
-/// 3. **glibc (§5.1):** if the target's glibc identity differs from
-///    the installed one, refuse — glibc anchor swaps belong to
-///    `glibc-apply --rollback`, never to symlink undo.
+/// 3. **glibc:** refuse undo only while a glibc stage is pending (`exception-reviewed:` safety gate).
 /// 4. **Existence (§5.5.3):** every store dir the target needs must
 ///    exist *before staging*; any missing → atomic failure listing all
 ///    of them.
 ///
 /// Pins are re-checked after the swap and violations are *warnings*
 /// (§5.6: undo is not a resolution).
+fn glibc_pending_state(conn: &Connection, flag_path: &Path) -> PkgResult<bool> {
+    Ok(flag_path.exists() || queries::pending_glibc(conn)?.is_some())
+}
+
 pub fn undo_to_generation(
     conn: &Connection,
     gen_id: i64,
@@ -1020,7 +1022,6 @@ pub fn undo_to_generation(
         )));
     }
 
-    // (3) glibc: undo never rolls the libc anchor.
     let target_set =
         ActivationSet::from_generation(queries::generation_package_set(conn, gen_id)?)?;
     let current_set = ActivationSet::current(conn)?;
@@ -1030,12 +1031,14 @@ pub fn undo_to_generation(
             .find(|((name, _), _)| name == "glibc")
             .map(|(_, (id, _))| id.store_dir_name())
     };
+    let glibc_pending =
+        glibc_pending_state(conn, &pkg_core::paths::at(crate::glibc::PENDING_FLAG))?;
     match (glibc_of(&target_set), glibc_of(&current_set)) {
-        (Some(t), Some(c)) if t != c => {
+        (Some(t), Some(c)) if t != c && glibc_pending => {
             return Err(PkgError::Gate(format!(
-                "generation {gen_id} carries a different glibc ({t} vs current {c}).\n\
-                 A symlink-tree undo does not roll back the glibc anchor swap; \
-                 use `glibc-apply --rollback` (the v13 rescue path) instead."
+                "generation {gen_id} carries a different glibc ({t} vs current {c}) while a staged glibc update is pending.\n\
+                 Allow the pending glibc-apply swap to complete or roll it back via \
+                 `glibc-apply --rollback` from the recovery path instead of symlink undo."
             )));
         }
         _ => {}
@@ -1485,5 +1488,32 @@ mod tests {
         assert_eq!(mode(&dst), 0o750);
         assert_eq!(mode(&dst.join("usr/lib/private")), 0o700);
         assert_eq!(mode(&dst.join("var/tmp/sticky")), 0o1777);
+    }
+
+    #[test]
+    fn glibc_pending_state_detects_flag_file_or_db_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flag = tmp.path().join("glibc-pending");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        pkg_db::schema::init_schema(&conn).unwrap();
+
+        assert!(!glibc_pending_state(&conn, &flag).unwrap());
+
+        fs::write(&flag, b"protocol = 1\n").unwrap();
+        assert!(glibc_pending_state(&conn, &flag).unwrap());
+        fs::remove_file(&flag).unwrap();
+        assert!(!glibc_pending_state(&conn, &flag).unwrap());
+
+        let pending = queries::PendingGlibc {
+            protocol: queries::GLIBC_PENDING_PROTOCOL,
+            target_version: "2.44".parse().unwrap(),
+            staged_sha256: "a".repeat(64),
+            glibc_apply_sha256: "b".repeat(64),
+            created_at: 1_700_000_000,
+        };
+        queries::set_pending_glibc(&conn, &pending).unwrap();
+        assert!(glibc_pending_state(&conn, &flag).unwrap());
+        queries::clear_pending_glibc(&conn).unwrap();
+        assert!(!glibc_pending_state(&conn, &flag).unwrap());
     }
 }
