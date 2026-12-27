@@ -1,6 +1,6 @@
 [package]
 name = "pkg-audit"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "pkg audit: advisories, deleted-inode process scan, supply-chain report"
 
