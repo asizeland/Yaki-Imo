@@ -344,6 +344,12 @@ pub enum Command {
         action: HooksAction,
     },
 
+    #[command(about = "Manage declarative imported /etc configuration")]
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+
     /// First-boot bootstrap checks (v13 §9 exposes --verify-layout).
     Bootstrap {
         /// Re-verify the glibc anchor/stage same-filesystem invariant.
@@ -443,6 +449,12 @@ pub enum HooksAction {
     Retry,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    #[command(about = "Apply imported /etc configuration from /etc/pkg/config.d/*.toml")]
+    Apply,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +473,17 @@ mod tests {
         assert!(
             Cli::try_parse_from(["pkg", "rebuild", "--affected", "--quiet", "--verbose",]).is_err()
         );
+    }
+
+    #[test]
+    fn config_apply_subcommand_parses() {
+        let cli = Cli::try_parse_from(["pkg", "config", "apply"]).unwrap();
+        let Command::Config {
+            action: ConfigAction::Apply,
+        } = cli.command
+        else {
+            panic!("expected config apply");
+        };
     }
 
     #[test]

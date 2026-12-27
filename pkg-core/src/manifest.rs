@@ -370,6 +370,72 @@ impl std::str::FromStr for HookOperation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupHook {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserHook {
+    pub name: String,
+    pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    pub home: String,
+    pub shell: String,
+    pub system: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenrcServiceHook {
+    pub name: String,
+    pub runlevel: String,
+    pub enable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "kebab-case")]
+pub enum HookItem {
+    Group(GroupHook),
+    User(UserHook),
+    OpenrcService(OpenrcServiceHook),
+}
+
+impl HookItem {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Group(hook) => format!("group:{}", hook.name),
+            Self::User(hook) => format!("user:{}", hook.name),
+            Self::OpenrcService(hook) => {
+                format!("openrc-service:{}:{}", hook.name, hook.runlevel)
+            }
+        }
+    }
+
+    pub fn order_rank(&self) -> u8 {
+        match self {
+            Self::Group(_) => 0,
+            Self::User(_) => 1,
+            Self::OpenrcService(_) => 2,
+        }
+    }
+
+    pub fn to_declaration_toml(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string(self)
+    }
+
+    pub fn from_declaration_toml(s: &str) -> Result<Self, toml::de::Error> {
+        let item: Self = toml::from_str(s)?;
+        validate_state_hook_item(&item).map_err(<toml::de::Error as serde::de::Error>::custom)?;
+        Ok(item)
+    }
+}
+
 // ---------------------------------------------------------------------
 // PackageManifest
 // ---------------------------------------------------------------------
@@ -399,6 +465,9 @@ pub struct PackageManifest {
     pub configure_args: Vec<String>,
     /// Typed `[hooks] operations`, deduplicated in [`HookOperation::ALL`] order.
     pub hooks: Vec<HookOperation>,
+    pub groups: Vec<GroupHook>,
+    pub users: Vec<UserHook>,
+    pub openrc_services: Vec<OpenrcServiceHook>,
     /// Declared options from `[options.<name>]` tables (v3), keyed by
     /// option name. A `BTreeMap` so every accessor that iterates it
     /// (`dep_set`, `opt_tag`, `options_export_env`) is deterministic.
@@ -461,6 +530,8 @@ impl PackageManifest {
             .into_iter()
             .filter(|operation| requested_hooks.contains(operation))
             .collect();
+        let (groups, users, openrc_services) =
+            parse_state_hooks(raw.hooks.groups, raw.hooks.users, raw.hooks.openrc_services)?;
 
         let provides = raw
             .provides
@@ -571,12 +642,30 @@ impl PackageManifest {
             source_dir: raw.build.source_dir,
             configure_args: raw.build.configure_args,
             hooks,
+            groups,
+            users,
+            openrc_services,
             options,
             compiler_cache: raw.build.compiler_cache,
             critical: raw.build.critical,
             binary: raw.build.binary,
             dkms,
         })
+    }
+
+    pub fn state_hook_items(&self) -> Vec<HookItem> {
+        self.groups
+            .iter()
+            .cloned()
+            .map(HookItem::Group)
+            .chain(self.users.iter().cloned().map(HookItem::User))
+            .chain(
+                self.openrc_services
+                    .iter()
+                    .cloned()
+                    .map(HookItem::OpenrcService),
+            )
+            .collect()
     }
 
     /// Builds the full `PackageId` (§7.7) for a build of this package,
@@ -870,6 +959,164 @@ struct RawManifest {
 struct RawHooks {
     #[serde(default)]
     operations: Vec<String>,
+    #[serde(default)]
+    groups: Vec<RawGroupHook>,
+    #[serde(default)]
+    users: Vec<RawUserHook>,
+    #[serde(default)]
+    openrc_services: Vec<RawOpenrcServiceHook>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGroupHook {
+    name: String,
+    #[serde(default)]
+    gid: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUserHook {
+    name: String,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    uid: Option<u32>,
+    #[serde(default)]
+    home: Option<String>,
+    #[serde(default)]
+    shell: Option<String>,
+    #[serde(default)]
+    system: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpenrcServiceHook {
+    name: String,
+    #[serde(default)]
+    runlevel: Option<String>,
+    #[serde(default)]
+    enable: Option<bool>,
+}
+
+fn validate_hook_identifier(field: &str, value: &str) -> Result<(), ManifestError> {
+    let mut chars = value.chars();
+    let valid_first = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'));
+    if value.is_ascii() && valid_first && valid_rest && !value.contains("..") {
+        Ok(())
+    } else {
+        Err(ManifestError::InvalidHook(format!(
+            "invalid hook {field} '{value}': expected identifier [A-Za-z0-9_][A-Za-z0-9_.@-]* without '..'"
+        )))
+    }
+}
+
+fn validate_hook_path(field: &str, value: &str) -> Result<(), ManifestError> {
+    let has_parent = std::path::Path::new(value)
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    let bad_char = value
+        .chars()
+        .any(|c| c == ':' || c == '\0' || c.is_whitespace() || c.is_control());
+    if value.starts_with('/') && !bad_char && !has_parent {
+        Ok(())
+    } else {
+        Err(ManifestError::InvalidHook(format!(
+            "invalid hook {field} '{value}': expected absolute path without '..', ':' or whitespace/control characters"
+        )))
+    }
+}
+
+fn validate_state_hook_item(item: &HookItem) -> Result<(), ManifestError> {
+    match item {
+        HookItem::Group(hook) => validate_hook_identifier("groups.name", &hook.name),
+        HookItem::User(hook) => {
+            validate_hook_identifier("users.name", &hook.name)?;
+            validate_hook_identifier("users.group", &hook.group)?;
+            validate_hook_path("users.home", &hook.home)?;
+            validate_hook_path("users.shell", &hook.shell)
+        }
+        HookItem::OpenrcService(hook) => {
+            validate_hook_identifier("openrc_services.name", &hook.name)?;
+            validate_hook_identifier("openrc_services.runlevel", &hook.runlevel)
+        }
+    }
+}
+
+fn dedup_state_hooks<T: PartialEq>(
+    items: Vec<T>,
+    key_of: impl Fn(&T) -> String,
+) -> Result<Vec<T>, ManifestError> {
+    let mut out: Vec<T> = Vec::new();
+    for item in items {
+        let key = key_of(&item);
+        if let Some(existing) = out.iter().find(|existing| key_of(existing) == key) {
+            if *existing != item {
+                return Err(ManifestError::InvalidHook(format!(
+                    "conflicting hook declarations for key '{key}'"
+                )));
+            }
+        } else {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+type StateHooks = (Vec<GroupHook>, Vec<UserHook>, Vec<OpenrcServiceHook>);
+
+fn parse_state_hooks(
+    raw_groups: Vec<RawGroupHook>,
+    raw_users: Vec<RawUserHook>,
+    raw_services: Vec<RawOpenrcServiceHook>,
+) -> Result<StateHooks, ManifestError> {
+    let mut groups = Vec::with_capacity(raw_groups.len());
+    for raw in raw_groups {
+        let hook = GroupHook {
+            name: raw.name,
+            gid: raw.gid,
+        };
+        validate_state_hook_item(&HookItem::Group(hook.clone()))?;
+        groups.push(hook);
+    }
+
+    let mut users = Vec::with_capacity(raw_users.len());
+    for raw in raw_users {
+        let group = raw.group.unwrap_or_else(|| raw.name.clone());
+        let hook = UserHook {
+            name: raw.name,
+            group,
+            uid: raw.uid,
+            home: raw.home.unwrap_or_else(|| "/var/empty".to_string()),
+            shell: raw.shell.unwrap_or_else(|| "/bin/false".to_string()),
+            system: raw.system.unwrap_or(true),
+        };
+        validate_state_hook_item(&HookItem::User(hook.clone()))?;
+        users.push(hook);
+    }
+
+    let mut openrc_services = Vec::with_capacity(raw_services.len());
+    for raw in raw_services {
+        let hook = OpenrcServiceHook {
+            name: raw.name,
+            runlevel: raw.runlevel.unwrap_or_else(|| "default".to_string()),
+            enable: raw.enable.unwrap_or(true),
+        };
+        validate_state_hook_item(&HookItem::OpenrcService(hook.clone()))?;
+        openrc_services.push(hook);
+    }
+
+    let groups = dedup_state_hooks(groups, |hook| format!("group:{}", hook.name))?;
+    let users = dedup_state_hooks(users, |hook| format!("user:{}", hook.name))?;
+    let openrc_services = dedup_state_hooks(openrc_services, |hook| {
+        format!("openrc-service:{}:{}", hook.name, hook.runlevel)
+    })?;
+    Ok((groups, users, openrc_services))
 }
 
 /// `name` and `version` are required (not `Option`) — if `[dkms]` appears
@@ -1094,6 +1341,7 @@ pub enum ManifestError {
     InvalidVersion(String),
     InvalidBuild(String),
     UnknownHookOperation(String),
+    InvalidHook(String),
     /// A selection passed to `dep_set`/`opt_tag`/`options_export_env`
     /// named an option the manifest never declared in `[options.<name>]`
     /// (v3). A hard error rather than a silent no-op: an unrecognized
@@ -1113,6 +1361,7 @@ impl fmt::Display for ManifestError {
             ManifestError::UnknownHookOperation(operation) => {
                 write!(f, "unknown hook operation: '{operation}'")
             }
+            ManifestError::InvalidHook(message) => write!(f, "invalid hook declaration: {message}"),
             ManifestError::UnknownOption(name) => {
                 write!(f, "unknown option in selection: '{name}'")
             }
@@ -1849,5 +2098,365 @@ check = "make check"
         let unknown =
             "name = \"hello\"\nversion = \"1\"\ncategory = \"app\"\n[build]\nsystem = \"unknown\"";
         assert!(PackageManifest::from_toml_str(unknown).is_err());
+    }
+
+    #[test]
+    fn parses_structured_hooks_with_defaults_and_canonical_items() {
+        let m = PackageManifest::from_toml_str(
+            r#"
+name = "openssh"
+version = "9.0"
+category = "app-shells"
+
+[hooks]
+operations = ["ldconfig"]
+
+[[hooks.groups]]
+name = "sshd"
+
+[[hooks.groups]]
+name = "wheel"
+gid = 10
+
+[[hooks.users]]
+name = "sshd"
+
+[[hooks.users]]
+name = "deploy"
+group = "wheel"
+uid = 1000
+home = "/home/deploy"
+shell = "/bin/sh"
+system = false
+
+[[hooks.openrc_services]]
+name = "sshd"
+
+[[hooks.openrc_services]]
+name = "nginx"
+runlevel = "boot"
+enable = false
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            m.groups,
+            vec![
+                GroupHook {
+                    name: "sshd".into(),
+                    gid: None,
+                },
+                GroupHook {
+                    name: "wheel".into(),
+                    gid: Some(10),
+                },
+            ]
+        );
+        assert_eq!(
+            m.users,
+            vec![
+                UserHook {
+                    name: "sshd".into(),
+                    group: "sshd".into(),
+                    uid: None,
+                    home: "/var/empty".into(),
+                    shell: "/bin/false".into(),
+                    system: true,
+                },
+                UserHook {
+                    name: "deploy".into(),
+                    group: "wheel".into(),
+                    uid: Some(1000),
+                    home: "/home/deploy".into(),
+                    shell: "/bin/sh".into(),
+                    system: false,
+                },
+            ]
+        );
+        assert_eq!(
+            m.openrc_services,
+            vec![
+                OpenrcServiceHook {
+                    name: "sshd".into(),
+                    runlevel: "default".into(),
+                    enable: true,
+                },
+                OpenrcServiceHook {
+                    name: "nginx".into(),
+                    runlevel: "boot".into(),
+                    enable: false,
+                },
+            ]
+        );
+
+        let items = m.state_hook_items();
+        assert_eq!(items.len(), 6);
+        assert_eq!(
+            items.iter().map(HookItem::order_rank).collect::<Vec<_>>(),
+            vec![0, 0, 1, 1, 2, 2]
+        );
+        assert_eq!(
+            items.iter().map(HookItem::key).collect::<Vec<_>>(),
+            vec![
+                "group:sshd",
+                "group:wheel",
+                "user:sshd",
+                "user:deploy",
+                "openrc-service:sshd:default",
+                "openrc-service:nginx:boot",
+            ]
+        );
+    }
+
+    #[test]
+    fn sidecar_style_recipe_with_structured_hook_arrays_parses() {
+        let m = PackageManifest::from_toml_str(
+            r#"
+name = "openssh"
+version = "9.7"
+category = "app-shells"
+
+[scripts]
+build = "make"
+install = "make install"
+
+[hooks]
+operations = ["font-cache"]
+
+[[hooks.groups]]
+name = "sshd"
+gid = 22
+
+[[hooks.users]]
+name = "sshd"
+uid = 22
+
+[[hooks.openrc_services]]
+name = "sshd"
+"#,
+        )
+        .unwrap();
+        assert_eq!(m.hooks, vec![HookOperation::FontCache]);
+        assert_eq!(m.groups.len(), 1);
+        assert_eq!(m.users.len(), 1);
+        assert_eq!(m.openrc_services.len(), 1);
+    }
+
+    #[test]
+    fn structured_hooks_reject_unknown_fields() {
+        for extra in [
+            "[[hooks.users]]\nname = \"sshd\"\nuid_max = 1",
+            "[hooks]\nunknown_hook_key = true",
+            "[[hooks.groups]]\nname = \"sshd\"\nextra = 1",
+            "[[hooks.openrc_services]]\nname = \"sshd\"\ncommand = \"rc-service sshd start\"",
+        ] {
+            let text = format!("name = \"example\"\nversion = \"1\"\ncategory = \"app\"\n{extra}");
+            assert!(PackageManifest::from_toml_str(&text).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn structured_hooks_reject_bad_identifiers_and_paths() {
+        for bad in ["../x", "", "a/b", "a..b", ".hidden", "-lead", "é"] {
+            let cases = [
+                format!("[[hooks.groups]]\nname = {bad:?}"),
+                format!("[[hooks.users]]\nname = {bad:?}"),
+                format!("[[hooks.users]]\nname = \"ok\"\ngroup = {bad:?}"),
+                format!("[[hooks.openrc_services]]\nname = {bad:?}"),
+                format!("[[hooks.openrc_services]]\nname = \"ok\"\nrunlevel = {bad:?}"),
+            ];
+            for hook in cases {
+                let text =
+                    format!("name = \"example\"\nversion = \"1\"\ncategory = \"app\"\n{hook}");
+                assert!(
+                    PackageManifest::from_toml_str(&text).is_err(),
+                    "accepted {hook}"
+                );
+            }
+        }
+
+        for (field, value) in [
+            ("home", "relative/path"),
+            ("home", "/a/../b"),
+            ("home", "/.."),
+            ("home", "/a/\0b"),
+            ("home", "/a:b"),
+            ("home", "/a b"),
+            ("home", "/a\tb"),
+            ("shell", "bin/sh"),
+            ("shell", "/bin/../sh"),
+            ("shell", "/bin/sh\n"),
+            ("shell", "/bin:sh"),
+        ] {
+            let text = format!(
+                "name = \"example\"\nversion = \"1\"\ncategory = \"app\"\n[[hooks.users]]\nname = \"ok\"\n{field} = {value:?}"
+            );
+            let err = PackageManifest::from_toml_str(&text).unwrap_err();
+            assert!(matches!(err, PkgError::Parse(_)));
+            assert!(err.to_string().contains(field));
+        }
+    }
+
+    #[test]
+    fn structured_hooks_dedup_identical_and_reject_conflicting_targets() {
+        let m = PackageManifest::from_toml_str(
+            r#"
+name = "example"
+version = "1"
+category = "app"
+
+[[hooks.groups]]
+name = "sshd"
+gid = 22
+
+[[hooks.groups]]
+name = "sshd"
+gid = 22
+
+[[hooks.users]]
+name = "sshd"
+
+[[hooks.users]]
+name = "sshd"
+group = "sshd"
+home = "/var/empty"
+shell = "/bin/false"
+system = true
+
+[[hooks.openrc_services]]
+name = "sshd"
+
+[[hooks.openrc_services]]
+name = "sshd"
+runlevel = "default"
+enable = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(m.groups.len(), 1);
+        assert_eq!(m.groups[0].gid, Some(22));
+        assert_eq!(m.users.len(), 1);
+        assert_eq!(m.openrc_services.len(), 1);
+
+        let conflict = r#"
+name = "example"
+version = "1"
+category = "app"
+
+[[hooks.users]]
+name = "sshd"
+shell = "/bin/sh"
+
+[[hooks.users]]
+name = "sshd"
+shell = "/bin/zsh"
+"#;
+        let err = PackageManifest::from_toml_str(conflict).unwrap_err();
+        assert!(matches!(err, PkgError::Parse(_)));
+        assert!(err.to_string().contains("user:sshd"));
+    }
+
+    #[test]
+    fn hook_item_declaration_toml_round_trips_and_rejects_unknown_fields() {
+        let items = vec![
+            HookItem::Group(GroupHook {
+                name: "sshd".into(),
+                gid: None,
+            }),
+            HookItem::Group(GroupHook {
+                name: "sshd".into(),
+                gid: Some(22),
+            }),
+            HookItem::User(UserHook {
+                name: "sshd".into(),
+                group: "sshd".into(),
+                uid: None,
+                home: "/var/empty".into(),
+                shell: "/bin/false".into(),
+                system: true,
+            }),
+            HookItem::User(UserHook {
+                name: "sshd".into(),
+                group: "sshd".into(),
+                uid: Some(22),
+                home: "/home/sshd".into(),
+                shell: "/bin/sh".into(),
+                system: false,
+            }),
+            HookItem::OpenrcService(OpenrcServiceHook {
+                name: "sshd".into(),
+                runlevel: "default".into(),
+                enable: true,
+            }),
+        ];
+        for item in items {
+            let text = item.to_declaration_toml().unwrap();
+            let tag = match item {
+                HookItem::Group(_) => "verb = \"group\"",
+                HookItem::User(_) => "verb = \"user\"",
+                HookItem::OpenrcService(_) => "verb = \"openrc-service\"",
+            };
+            assert!(text.contains(tag), "{text}");
+            let parsed = HookItem::from_declaration_toml(&text).unwrap();
+            assert_eq!(parsed, item);
+        }
+
+        let mut unknown_field = HookItem::Group(GroupHook {
+            name: "sshd".into(),
+            gid: None,
+        })
+        .to_declaration_toml()
+        .unwrap();
+        unknown_field.push_str("extra = \"x\"\n");
+        assert!(HookItem::from_declaration_toml(&unknown_field).is_err());
+    }
+
+    #[test]
+    fn declaration_toml_rejects_injection_and_bad_identifiers() {
+        for bad_user in [
+            UserHook {
+                name: "ok".into(),
+                group: "ok".into(),
+                uid: Some(100),
+                home: "/home/ok:999:x".into(),
+                shell: "/bin/false".into(),
+                system: true,
+            },
+            UserHook {
+                name: "ok".into(),
+                group: "ok".into(),
+                uid: Some(100),
+                home: "/home/ok\nroot:x:0:0::/:/bin/sh".into(),
+                shell: "/bin/false".into(),
+                system: true,
+            },
+            UserHook {
+                name: "ok".into(),
+                group: "ok".into(),
+                uid: Some(100),
+                home: "/home/ok".into(),
+                shell: "/bin/sh extra".into(),
+                system: true,
+            },
+        ] {
+            let text = HookItem::User(bad_user).to_declaration_toml().unwrap();
+            assert!(HookItem::from_declaration_toml(&text).is_err(), "{text}");
+        }
+        let bad_group = HookItem::Group(GroupHook {
+            name: "../evil".into(),
+            gid: Some(100),
+        })
+        .to_declaration_toml()
+        .unwrap();
+        assert!(HookItem::from_declaration_toml(&bad_group).is_err());
+        let bad_openrc = HookItem::OpenrcService(OpenrcServiceHook {
+            name: "ok".into(),
+            runlevel: "default:x".into(),
+            enable: true,
+        })
+        .to_declaration_toml()
+        .unwrap();
+        assert!(HookItem::from_declaration_toml(&bad_openrc).is_err());
     }
 }

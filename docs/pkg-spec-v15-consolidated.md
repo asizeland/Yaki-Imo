@@ -88,6 +88,19 @@ NetworkManager plus the self-hosting sys-devel toolchain) and its end-to-end pro
 | 11 | Persistent interactive debug workspaces, explicit phase entry/resume/removal, and source/recipe patch export; interactive artifacts never enter canonical build/cache/install paths | §7.11, §16.1 |
 | 12 | Typed post-activation cache hooks: fixed operations and order, plan-wide coalescing, target-root sandboxing, persistent failure state and retry; additive DB schema v4 preserves v3 undo | §4.1, §7.12, §9.2, §16.1 |
 
+### Config and hooks amendment (post-v15) — conffiles, declarative config, and state hooks
+
+Amends the store-symlink assumptions for `/etc` conffiles and extends typed hooks beyond cache maintenance.
+Origin tag: *config & hooks amendment*. Source proposal and owner decisions: workspace
+`docs/specs/pkg-config-and-hooks-spec-amendment.md`.
+
+| # | Change | Lands in |
+|---|---|---|
+| 1 | Conffiles materialized as real file copies on target root (never store symlinks), tracked in `conffile_state`; `.pkg-new` sidecar for user-modified upgrades; removal deletes only unmodified files | §7.13 (new), §9.2, §14.1 |
+| 2 | Declarative imported `/etc` configuration (`[[config_file]]` literal-text blocks, no application-option checking, `.pkg-prev` backup, imported-over-package precedence); `pkg config apply` | §7.14 (new), §16.1 |
+| 3 | Structured declarative state hooks `[[hooks.groups]]`, `[[hooks.users]]`, `[[hooks.openrc_services]]` (explicit OpenRC placeholder verb); post-sequence coalescing by `(verb, target)` with explicit conflict errors; per-verb writable-path sandbox allowlists | §4.1, §7.12, §7.12.1 (new) |
+| 4 | `hook_failures` generalized to parameterized keys via additive table rebuild — schema v5 (v3 and v4 generations remain undo-compatible under `3..=SCHEMA_VERSION`); `pkg hooks status` / `pkg hooks retry` handle parameterized keys | §9.2, §9.2.1, §16.1 |
+
 ---
 
 ## 1. Overview
@@ -159,10 +172,13 @@ now live directly in `pkg-meta.toml`; legacy `source.toml` remains accepted, but
 `configure_args` where applicable, and optional `source_dir` selection. `[scripts]` can supply or override phases
 inline; an external and inline definition of the same phase is an error. See §10.9.
 
-**`[hooks]` table (v15).** `operations` is a list containing only `ldconfig`, `font-cache`, `mime-cache`,
-`icon-cache`, `desktop-database`, or `glib-schemas`. Parsing rejects unknown operations and fields, removes duplicates, and applies the central order in
-§7.12. Recipes declare required maintenance but cannot supply hook commands. The recipe's runtime dependency graph
-must provide the corresponding tool. See §7.12.
+**`[hooks]` table (v15; extended by *config & hooks amendment*).** `operations` is a list containing only
+`ldconfig`, `font-cache`, `mime-cache`, `icon-cache`, `desktop-database`, or `glib-schemas`. Parsing rejects unknown
+operations and unknown fields (in both `operations` and the structured hook arrays below) and removes duplicates. In addition, `[hooks]` accepts three optional arrays of tables:
+`[[hooks.groups]]`, `[[hooks.users]]`, and `[[hooks.openrc_services]]` with the exact field sets and defaults in §7.12.1.
+Recipes declare required state, never hook shell commands, hook programs, or ordering fields. The recipe's runtime
+dependency graph must provide any external tool a hook verb executes. Cache `operations` run in the central order in
+§7.12; the three structured arrays execute post-sequence per §7.12.1.
 
 **`[dkms]` table — IMPLEMENTED for runtime module management (v15).** The canonical metadata form is:
 
@@ -797,11 +813,266 @@ theme directory under `/usr/share/icons` for icons, `/usr/share/applications` fo
 target's `/var/log/pkg/`.
 
 A failed hook produces a failed command outcome but **does not roll back or mark uncommitted** the activated package
-set. Later hooks and DKMS still run. Schema v4's `hook_failures` current-state table records operation, timestamps,
-attempt count, root-relative log path, and bounded error summary. `pkg hooks status` lists outstanding work;
-`pkg hooks retry` reruns only those operations, clears successes, and creates no generation. The v3→v4 migration is
-additive, so v3 and v4 generation package sets remain undo-compatible. Arbitrary maintainer hooks, users/services,
-and initramfs operations remain outside this initial operation set.
+set. Later hooks and DKMS still run. `hook_failures` (schema v4; rebuilt by schema v5 in §9.2.1 for parameterized
+keys) records operation/hook key, timestamps, attempt count, root-relative log path, and bounded error summary, plus
+`declaration` for parameterized verbs. `pkg hooks status` lists outstanding work; `pkg hooks retry` reruns only those
+operations, clears successes, and creates no generation. v3 and v4 generation package sets remain undo-compatible
+under schema v5. Arbitrary maintainer hooks, live daemon start/stop/restart inside the hook sandbox, Simmer candidate
+apply, and initramfs operations remain outside the typed hook operation set. *(config & hooks amendment)*
+
+#### 7.12.1 Declarative state hooks: `groups`, `users`, `openrc_services` *(config & hooks amendment)*
+
+Three structured arrays extend `[hooks]`. All are optional; omitted fields take the defaults below. Unknown fields
+inside any hook table are rejected at recipe parse time. These declarations are serialized into the installed
+`.pkg-recipe-manifest.toml` sidecars in canonical form alongside `operations` so post-transaction collection reads
+incoming and outgoing sidecars uniformly.
+
+```toml
+[[hooks.groups]]
+name = "sshd"
+gid = 22                        # optional; omitted = allocate system gid
+
+[[hooks.users]]
+name = "sshd"
+group = "sshd"                  # optional primary group name; omitted = same as user name
+uid = 22                        # optional; omitted = allocate system uid
+home = "/var/empty"             # optional, default "/var/empty"
+shell = "/bin/false"            # optional, default "/bin/false"
+system = true                   # optional, default true
+
+[[hooks.openrc_services]]
+name = "sshd"
+runlevel = "default"            # optional, default "default"
+enable = true                   # optional, default true
+```
+
+**Identifier and declaration rules.** For `groups.name`, `users.name`, `openrc_services.name` and `runlevel`,
+values must be non-empty ASCII strings matching `[A-Za-z0-9_][A-Za-z0-9_.@-]*` and containing no `..` substring
+(rejected at manifest parse time). `users.home` must be an absolute path starting with `/` and containing no `..`
+path components, no `:` characters, and no whitespace or control characters. `users.shell` must start with `/` and
+likewise contain no `..` component, `:` characters, or whitespace/control characters. The same checks run when
+deserializing a retry `declaration` (`HookItem::from_declaration_toml`). `group` in `users` follows the same identifier rule as
+`groups.name`.
+
+**Canonical hook key and `declaration` serialization.** `HookItem` in `pkg-core` represents only the three structured state hooks as an internally tagged serde enum
+(`#[serde(tag = "verb")]`, variants `Group`, `User`, `OpenrcService` with `rename_all = "kebab-case"` giving tag
+strings `"group"`, `"user"`, `"openrc-service"`; cache operations stay in `HookOperation` and `operations` list).
+Inner hook structs carry `#[serde(deny_unknown_fields)]`. Optional numeric fields `gid` and `uid` use
+`#[serde(default, skip_serializing_if = "Option::is_none")]` so `toml::to_string` never encounters a bare `None`. Canonical `hook_failures.operation` strings are `group:<name>`,
+`user:<name>`, `openrc-service:<name>:<runlevel>` (and legacy cache names `ldconfig` etc. unchanged).
+`hook_failures.declaration` for a structured hook is `toml::to_string` of the single-item table representation
+`{ verb = "<verb>", <normalized fields...> }` with explicit defaults filled in (normalized item) and is parsed
+back by deserializing into the tagged enum plus checking `deny_unknown_fields` on inner structs. Log filenames
+replace `:` with `_` in the canonical key (`hook-user_sshd.log`) under `/var/log/pkg/`.
+
+**Execution mechanism and path confinement.** Pure filesystem state verbs (`group`, `user`, `openrc_services`)
+execute **directly in Rust inside `pkg-build`** against explicit `root`-rooted paths — never via external shell
+commands (`useradd`/`rc-update` are not spawned) and never through `root.join("/abs")` (use a root-relative join
+that strips leading `/` and verifies canonical parent containment inside `root`). They never execute a network
+operation or touch host `/etc`. Text updates to `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow` read
+existing bytes (following a read-only symlink to a store copy is fine) and write a temp file in the parent dir +
+atomic `rename` over the target — renaming over a store symlink replaces the symlink inode itself and **never**
+writes through into store. Only when an entry must be appended/updated is a write performed; unchanged content
+leaves the file and its mode untouched. Cache `operations` continue to use the §7.12 bwrap sandbox
+(`run_target_root_command`). Hook logs (outcomes, summaries) are still written under target `/var/log/pkg/` by
+`pkg-build`.
+
+- `group` (`group:<name>`): ensure a group named `name` exists. If group `name` already exists and an explicit `gid`
+  was given that differs from the existing group's gid, fail the hook item with a conflict error (never renumber an
+  existing group). Touches only `/etc/group` and, when `/etc/gshadow` exists on target root, `/etc/gshadow`. New line
+  format is `<name>:x:<gid>:` in both files (for `/etc/gshadow` use `<name>:!:<gid>:`). When `gid` is omitted for a
+  new group, allocate the lowest unused gid >= 100 (scanning existing numeric gids).
+- `user` (`user:<name>`): ensure a user named `name` exists with primary group `group` (default `<name>`), `uid` (when
+  specified), `home` (default `/var/empty`), and `shell` (default `/bin/false`). Ensure its primary group `group`
+  exists first (if missing, create it in `/etc/group` and `/etc/gshadow` using explicit `uid` value if `uid` is given
+  and that gid is unused and >= 100, else lowest unused gid >= 100; never renumber an existing group with that name).
+  If user `name` already exists: if explicit `uid` differs from existing uid, fail hook item with a conflict error
+  (never renumber a live user); otherwise leave its `uid`, primary gid, and password hash untouched and update only
+  `home` and `shell` fields when they differ from the declared normalized values. New `/etc/passwd` line format:
+  `<name>:x:<uid>:<gid>:<name>:<home>:<shell>`. New `/etc/shadow` line (only when `/etc/shadow` exists on target
+  root): `<name>:*:0:0:99999:7:::`. Touch only `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`. Mode of
+  rewritten files: preserve existing file mode if file existed, else `0644` for passwd/group/gshadow and `0600`
+  for shadow.
+- `openrc_services`: OpenRC placeholder verb, explicitly OpenRC-scoped (no `init` field). `enable = true` creates or
+  leaves present symlink `/etc/runlevels/<runlevel>/<name>` pointing to `../../init.d/<name>` and fails with a clear
+  hook error if `/etc/init.d/<name>` does not exist on the target root; `enable = false` removes that runlevel symlink
+  if present (never removes `/etc/init.d/<name>` itself). Pure filesystem operation — it never starts, stops, or
+  restarts daemons. Writes only `/etc/runlevels/`. Packages ship their OpenRC script at `etc/init.d/<name>` via their
+  `install` phase; runlevel links are owned by this state, never shipped in packages. Future Simmer integration does
+  not extend this verb: Simmer packages install native typed service definitions into `/usr/lib/simmer/services/`
+  through normal `install` (package layer, store symlinks under `/usr`, no hook), and target membership/candidate
+  apply is deferred to Simmer's candidate flow (Simmer spec §5.3, §11.1, Stage 7).
+
+**Execution timing, collection, deduplication, and conflicts:**
+
+- The three verbs run **once post-sequence** — after all per-package activations and package-state commits in a build
+  plan (and after the package-set update for remove/autoremove/undo). They do not run per activation inside worker
+  threads. Desired `items` are computed **once from the final installed package set** at post-sequence execution time
+  (not by unioning intermediate per-node `items` snapshots accumulated while a cascade is still activating nodes).
+  The full post-sequence order is fixed as: (1) `group` hooks, (2) `user` hooks, (3) `openrc_services` hooks,
+  (4) imported config file application (§7.14), (5) the six cache `operations` in their existing §7.12 central order,
+  (6) DKMS reconcile. Step (4) runs on install/upgrade/build plans and on remove/autoremove, and is **skipped on
+  `pkg undo`** (undo never modifies or re-applies imported configs per §7.14 and §14.1). Post-sequence `pkg hooks retry`
+  runs outstanding hook items in their relative order within this sequence, without running step (4).
+- Desired state is computed from the **final installed package set** after the transaction (incoming installed
+  manifests plus outgoing sidecars consulted only to clean up state owned by packages no longer installed, applied
+  against the final target set so stale outgoing removals never erase incoming additions). For `user` and `group`,
+  removal of the requesting package leaves existing users/groups in place (user data and file ownership must not be
+  deleted implicitly) — reconcile-on-removal for these two verbs is a no-op. For `openrc_services` `enable = true`,
+  removal of the owning package removes its `/etc/runlevels/...` symlinks for that service name (outgoing cleanup),
+  while another still-installed package declaring the same `(name, runlevel)` keeps the link present.
+- Within one plan, declarations coalesce by `(verb, target_key)` where `target_key` is `group:<name>`,
+  `user:<name>`, or `openrc-service:<name>:<runlevel>`. Identical normalized declarations merge. Two declarations
+  for the same `(verb, target_key)` with **different** normalized field sets (e.g. differing `uid`, `home`, or
+  `enable`) are an explicit hook conflict reported naming the requesting package names (tracked per item from
+  manifest/sidecar package names) and the differing normalized declarations; all conflicting items for that key
+  are skipped without choosing last-writer-wins and without rolling back activated packages.
+- Hook failures record into schema v5 `hook_failures` with `operation` = canonical hook key (`group:<name>`,
+  `user:<name>`, `openrc-service:<name>:<runlevel>`, or the six legacy cache names unchanged) and `declaration` =
+  canonical TOML serialization of the normalized structured hook item — EXCEPT conflict failures and legacy
+  `operations` entries, which store `declaration = ''`. `pkg hooks status` displays key and summary; `pkg hooks retry`
+  re-executes legacy `operations` by name (`declaration = ''` with a parseable cache `HookOperation` key) and
+  structured hooks by parsing and validating `declaration` (`from_declaration_toml` re-validates identifiers and
+  paths), clears rows that succeed, and creates no generation. A failure row with `declaration = ''` whose key is
+  not a cache operation (conflict sentinel) is never replayed as one side: `pkg hooks retry` leaves that row in
+  `hook_failures`, reports it as unresolved (instructing to fix package recipes and run a normal package
+  transaction), and continues retrying other valid rows. Unparseable `declaration` rows likewise fail individually
+  without aborting retries of other rows.
+
+---
+
+### 7.13 Conffile Materialization and `/etc` Ownership *(config & hooks amendment)*
+
+Purpose: store directories stay immutable. Activated regular files under `/etc` that users or tools edit are real
+files on the target rootfs, never symlinks into `.store`. `conffile_state(path, package_id, original_hash)` tracks
+`original_hash` = SHA-256 hex of the pristine package-shipped bytes (§9.2). Whether a live file is modified is always
+recomputed by hashing the live file and comparing with `original_hash` — no separate flag is stored.
+
+**Classification of package-shipped `etc/` paths at activation:**
+
+1. `etc/init.d/` regular files remain **store symlinks** (package-owned OpenRC service scripts). Packages MUST NOT ship
+   files under `etc/runlevels/` (runlevel links belong to `openrc_services` state); if shipped, they are still linked
+   as store symlinks like any ordinary `/usr` file and their behavior is unsupported.
+2. `etc/ld.so.cache` is materialized as a **real file on the rootfs** (so root `ldconfig` never writes through into a
+   store dir) but is **not** tracked as a conffile row — it is refreshed by the activation `ldconfig` run.
+3. All other regular files shipped under `etc/` are **conffiles**: materialized as real file copies with the package's
+   shipped permission mode, tracked in `conffile_state` keyed by root-relative path (`/etc/...`).
+
+**Idempotent materialization rules during activation (install, upgrade, full-tree stage→activate relink, and undo):**
+
+- If the target path `P` on the rootfs is **missing or still a symlink** (including a pre-amendment store symlink):
+  atomically replace it via `rename` (never open-truncate through a symlink) with a copy of the pristine store file at
+  package mode, and upsert `conffile_state` `(P, owning package id, sha256(pristine))`.
+- If `P` exists as a **regular file** and its prior `conffile_state` owner identity (looked up from `package_id` in
+  `packages` before deletion) equals the package `Identity` (name, version, abi_tag, opt_tag, arch) now owning `P`:
+  compare live hash `live_hash` with `prior.original_hash`. If `live_hash == prior.original_hash` (unmodified): leave
+  live `P` untouched when `new_hash == prior.original_hash` (normal relink — file and row unchanged), and atomically
+  write new pristine copy at mode updating `original_hash` to `new_hash` when `new_hash != prior.original_hash`
+  (same-identity rebuild changed shipped bytes). If `live_hash != prior.original_hash` (user-modified): leave live
+  `P` untouched; write `<P>.pkg-new` (replacing stale one) only when `new_hash != prior.original_hash`, and update
+  `original_hash` to `new_hash`. `pkg undo` across unchanged package sets therefore never alters live `/etc` contents
+  (§14.1).
+- If `P` exists as a regular file for a **different (upgrade/downgrade) package identity** owning `P`:
+  - Compute `modified = sha256(live P) != old original_hash` from the pre-activation `conffile_state` row.
+  - If `!modified`: atomically replace `P` with the new pristine copy at new package mode and update
+    `conffile_state.original_hash` to the new pristine hash.
+  - If `modified`: leave live `P` untouched, write the new pristine copy atomically to `<P>.pkg-new` (replacing any
+    older `<P>.pkg-new`), update `conffile_state` to the new `package_id` and new pristine `original_hash`, and include
+    `P` in the transaction notes. (Approved rule: `original_hash` always advances to the latest shipped pristine hash.)
+- If `P` exists as a regular file with **no prior `conffile_state` row** (pre-existing user file or left behind by an
+  earlier removal): treat as user-modified unless live bytes already equal new pristine bytes. Record the new
+  `original_hash`; if unequal, leave `P` untouched and write `<P>.pkg-new`.
+- An imported config (§7.14) claiming `P` takes precedence: conffile materialization excludes imported paths from
+  overwrite, `<P>.pkg-new` writing, and removal deletion. After step (4) of §7.12.1 applies imported content at `P`,
+  any `conffile_state` row for `P` (present only when a package ships `P`) is updated to `original_hash` = SHA-256 of
+  the applied imported content.
+
+**Removal, autoremove, and undo cleanup:**
+
+- Before deleting an owning package's `packages` DB row (foreign key `conffile_state.package_id REFERENCES
+  packages(id)`): for each of its `conffile_state` paths `P` not now shipped by another remaining installed package,
+  delete `P` from the rootfs **only if** `P` is a regular file whose SHA-256 equals `original_hash`, remove any
+  leftover `<P>.pkg-new`, and delete its `conffile_state` row. User-modified `P` is left on disk (its `conffile_state`
+  row is deleted with ownership so a later package shipping `P` follows the "no prior row" rule). For paths now also
+  shipped by another remaining package, transfer `package_id` to that package without overwriting live `P` when
+  live `P` equals the old or new `original_hash` or is user-modified (apply the same-idempotency rules above).
+- Undo restores package sets and relinks via stage→activate: conffile paths whose owning package identity is unchanged
+  are untouched; paths owned by packages added/removed by the undone transaction follow the rules above. Prior config
+  bytes are **never** restored by `pkg undo`, and `pkg undo` output continues to state `/etc` is not reverted (§14.1).
+
+---
+
+### 7.14 Declarative Imported `/etc` Configuration *(config & hooks amendment)*
+
+Users and administrators can declare desired `/etc` files declaratively as literal text, Nix-inspired but with **no
+application-option or semantic checking**: configuration correctness is the application's and user's concern.
+
+**Source and format.** The import directory is `/etc/pkg/config.d/` on the target rootfs, reading `*.toml` files in
+lexicographic filename order (regular files only; subdirectories and non-`.toml` names ignored). Each file may contain
+zero or more `[[config_file]]` tables:
+
+```toml
+[[config_file]]
+path = "/etc/ssh/sshd_config"   # required: absolute target path inside /etc
+mode = "0644"                   # optional, default "0644" (4-digit octal)
+owner = "root"                  # optional, default "root"
+group = "root"                  # optional, default "root"
+restart_services = ["sshd"]     # optional, default [] — used only by explicit `pkg config apply`
+content = '''
+PermitRootLogin prohibit-password
+'''
+```
+
+Unknown table fields are rejected. TOML multiline literal string rules apply: the newline immediately after opening
+`'''` is trimmed and `content` is written verbatim as UTF-8 bytes (closing `'''` placed on its own line keeps the
+trailing newline). Two `[[config_file]]` entries with the same `path` — within one file or across different files in
+the directory — are a hard error naming both sources (or entries); nothing is partially applied from that invalid
+set. `mode`, `owner`, and `group` strings that fail validation below are hard errors for that `pkg config apply` or
+activation config pass.
+
+**Validation boundary (filesystem safety only):**
+
+- `path` must start with `/etc/` (and not equal bare `/etc`), contain no `..` path components and no NUL bytes.
+- Canonicalizing/resolving intermediate directory components on the target rootfs must keep them inside target
+  `/etc` (an intermediate symlink escaping `/etc` is rejected). Final component replacement MUST use `rename` of a
+  temp file created in `P`'s parent directory, so even if `P` itself is a symlink its target is never opened or
+  truncated through.
+- `mode` must match `0[0-7]{3}` (exactly four characters: leading `0` followed by three octal digits, value
+  `0000`–`0777`, e.g. `"0644"`).
+- `owner` and `group` must resolve to an existing user/group name or numeric id on the target rootfs (`/etc/passwd` and
+  `/etc/group` after conffile materialization and `groups`/`users` hooks — config pass applies after conffiles, and
+  `groups`/`users` state hooks, when scheduled together). Unresolvable owner/group is a hard error naming the path.
+- `restart_services` entries are non-empty service names `[A-Za-z0-9_.@-]+`.
+
+**Precedence, backups, and lifecycle:**
+
+- Imported configs are **authoritative** for their `path`: conffile materialization (§7.13) excludes imported paths
+  from package conffile overwrite, `.pkg-new` writing, and removal deletion. If a package ships an imported path `P` as
+  a conffile, `conffile_state` records `original_hash` = SHA-256 of the **applied imported content** so
+  `sha256(live P) == original_hash` holds immediately after apply.
+- Before overwriting an existing regular file `P` whose bytes differ from rendered `content`, save a copy of live `P`
+  (preserving its live permission bits) to `<P>.pkg-prev` atomically, then write new `content` to temp file in parent
+  dir, apply `mode`, `chown` (`owner`, `group` resolved in target root), and `rename` over `P`. If live bytes already
+  equal `content`, ensure `mode`/`owner`/`group` match and skip rewriting bytes or touching `.pkg-prev`.
+- When a previously imported path disappears from `/etc/pkg/config.d/`, `pkg config apply` and activation do **not**
+  delete or rewrite it. If an installed package ships that `P` as a conffile, ensure a `conffile_state` row exists for
+  `P` with the package's shipped `original_hash` (treat as user-modified: never auto-replace live `P` with package
+  default). Otherwise leave it as an unmanaged file. No deletion of `.pkg-prev` is performed automatically.
+- Activation integration: imported config files are written at step (4) of the fixed post-sequence order in §7.12.1
+  (after package conffile materialization during activation and after `group`/`user`/`openrc_services` hooks, so
+  hook-created users can own imported files, and before cache operations and DKMS reconcile). Automatic activation
+  applies files only and **does not** execute `restart_services`. If imported config validation or file application
+  fails during activation, already-activated packages remain committed and the failure is reported in transaction
+  notes/errors without rolling back package state.
+
+**`pkg config apply` (§16.1):**
+
+- Runs on the target rootfs (exclusive `pkg` lock), validates the entire merged config set **before writing anything**
+  (so validation errors apply zero files), writes changed files with `.pkg-prev` backups, then executes each requested
+  `restart_services` entry via the active service manager on the live rootfs — for OpenRC, `rc-service <name> restart`
+  resolved on the target rootfs (never inside the §7.12 network-isolated hook sandbox). Restart failures are reported
+  individually; `pkg config apply` exits non-zero if validation, file application, or any requested restart failed.
+- `pkg undo` never modifies, removes, or restores imported config files or `.pkg-prev` files (§14.1).
 
 ---
 
@@ -846,7 +1117,7 @@ the honesty of declared options: `add_deps` with no resulting soname linkage is 
 
 (Unchanged from v10.)
 
-### 9.2 Schema [REVISED — schema v4]
+### 9.2 Schema [REVISED — schema v5]
 
 ```sql
 CREATE TABLE packages (
@@ -862,8 +1133,13 @@ CREATE TABLE packages (
     UNIQUE(name, version, abi_tag, opt_tag, arch)
 );
 
--- dependencies, files, virtual_providers, alternative_prefs, conffile_state:
--- unchanged from v10.
+-- dependencies, files, virtual_providers, alternative_prefs: unchanged from v10.
+-- conffile_state (defined here by config & hooks amendment, §7.13):
+CREATE TABLE conffile_state (
+    path TEXT PRIMARY KEY,                             -- rootfs path beginning /etc/
+    package_id INTEGER NOT NULL REFERENCES packages(id),
+    original_hash TEXT NOT NULL                        -- sha256 hex of last applied baseline bytes
+);
 ```
 
 **`track` enum.** The `'binary'` value stays legal even though the binary track is deferred (§10.2): removing it
@@ -887,6 +1163,32 @@ above: a wrong empty tag causes a redundant rebuild, never a wrong link).
 `provenance`; `build_history`; `cascade_id`. **Schema v4** additively introduces `hook_failures` (§7.12), keyed by
 operation and containing first/last failure timestamps, attempts, root-relative log path, and bounded error summary.
 Its package-set semantics are identical to v3, so undo accepts both versions.
+
+**Schema v5** *(config & hooks amendment)* rebuilds `hook_failures` (table rename + create + copy + drop inside one
+transaction, preserving all existing failure rows with `declaration = ''`) because the v4 `CHECK (operation IN (...))`
+constraint forbade parameterized hook keys. `SCHEMA_VERSION` becomes `5`; generation `schema_ver` values `3`, `4`, and
+`5` remain mutually undo-compatible (`3..=SCHEMA_VERSION` check). `conffile_state` itself already exists in DDL and
+needs no table rebuild — activation simply begins writing and reading rows per §7.13. Schema v5 DDL also creates
+additively via `CREATE TABLE IF NOT EXISTS` the tracking table `imported_config_paths (path TEXT PRIMARY KEY)`:
+it records exactly which conffile paths are currently baselined by an imported config, so when an import leaves
+`config.d` `pkg` can reset ONLY previously imported rows back to the package's shipped pristine hash (leaving live
+bytes untouched and treated as user-modified per §7.14) without touching ordinary package conffiles. Adding a table
+via `CREATE TABLE IF NOT EXISTS` needs no version change above 5; all rows and package sets remain undo-compatible.
+
+```sql
+CREATE TABLE hook_failures (
+    operation TEXT PRIMARY KEY,            -- legacy cache op name, or 'group:<name>' / 'user:<name>' / 'openrc-service:<name>:<runlevel>'
+    first_failed_at INTEGER NOT NULL,
+    last_failed_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL CHECK (attempts > 0),
+    log_path TEXT NOT NULL,
+    error_summary TEXT NOT NULL,
+    declaration TEXT NOT NULL DEFAULT ''   -- canonical TOML item for structured hooks; '' for cache ops and conflicts
+);
+CREATE TABLE imported_config_paths (
+    path TEXT PRIMARY KEY                  -- rootfs path currently baselined by an imported config (§7.14)
+);
+```
 
 **`generations` and `generation_packages`** — committed in the same SQLite transaction as the installed-set
 change (record and state atomic by construction). See §14.1 for the model.
@@ -1353,7 +1655,8 @@ should be older."
 - **Kernels** are undoable (store dirs + `/boot` entries), but undo never touches the running kernel's modules
   and never removes the last bootable kernel — §12's existing refcount guard.
 - **`/etc` is out.** Conffile state is not reverted: restoring old configs on top of newer-migrated data is
-  data corruption, not recovery. `pkg undo` output states this limitation every time.
+  data corruption, not recovery. Materialized conffiles, `<P>.pkg-new` files, imported configs (§7.14), and `.pkg-prev`
+  files are all outside what `pkg undo` reverts (§7.13, §7.14). `pkg undo` output states this limitation every time.
 
 **Pins, reconciliation, schema versions.** Undo never modifies `pins.toml` (it reverts state, not user
 configuration) but re-checks pins post-undo and warns without blocking — pins constrain future resolutions;
@@ -1551,10 +1854,18 @@ pkg db regenerate
     Rebuild database from installed packages.
 
 pkg hooks status
-    Show outstanding failed maintenance operations (§7.12).
+    Show outstanding failed maintenance and state hook items by canonical hook key (§7.12, §7.12.1).
 
 pkg hooks retry
-    Retry outstanding operations without changing the package set or recording a generation.
+    Retry outstanding hook items (cache operations and declared structured hooks) in their §7.12.1 relative
+    order without changing the package set or recording a generation. Creates no /etc state hooks beyond the
+    stored declarations.
+
+pkg config apply
+    Validate and apply imported configuration files from /etc/pkg/config.d/*.toml on the target rootfs (§7.14).
+    Validates the entire set before writing any file; writes changed files atomically with .pkg-prev backups.
+    Then runs declared restart_services via the active service manager on the live rootfs (OpenRC: rc-service
+    <name> restart). Exits non-zero if validation, file application, or any requested restart failed.
 ```
 
 **Note on `--background`, `--attach`, `pkg cancel-build`, `pkg cascade --at <time>`.** The v14 delta lists
@@ -1869,6 +2180,14 @@ The v15 §8 wording narrows v12's "reports and records, does not block installs"
 only for ISA notes and binary-blob findings; undeclared linkage and a floor above the in-scope libc ceiling
 are hard failures. Where this document and the code disagree beyond these rulings,
 the code is younger than the text — file it.
+
+**A.11 Config and hooks amendment placements.** Post-v15 spec change sourced from workspace proposal
+`docs/specs/pkg-config-and-hooks-spec-amendment.md` (owner-approved 2026-12-27). New sections §7.12.1 (state hooks),
+§7.13 (conffile materialization — gives §14.1's previously dangling "conffile state" references a concrete model and
+`conffile_state` CRUD semantics), and §7.14 (imported `/etc` configs and `pkg config apply`). §9.2 `conffile_state` DDL
+spelled out explicitly (previously covered by the "(unchanged from v10)" placeholder). Schema v5 rebuilds only
+`hook_failures`; `conffile_state` DDL is unchanged so existing v4 databases migrate additively via the v5
+`hook_failures` rebuild alone. Undo `schema_ver` acceptance stays `(3..=SCHEMA_VERSION)` in code.
 
 ---
 

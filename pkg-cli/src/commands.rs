@@ -60,8 +60,8 @@ use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::cli::{
-    AlternativesAction, Cli, Command, DbAction, EnvAction, HooksAction, KeyAction, OutputFlags,
-    ProfileAction, TransactionFlags,
+    AlternativesAction, Cli, Command, ConfigAction, DbAction, EnvAction, HooksAction, KeyAction,
+    OutputFlags, ProfileAction, TransactionFlags,
 };
 use crate::options;
 use crate::preview::{format_dry_run_preview, DryRunPlan};
@@ -748,6 +748,7 @@ pub fn dispatch(cli: Cli) -> PkgResult<()> {
         Command::Key { action } => cmd_key(action),
         Command::Db { action } => cmd_db(action),
         Command::Hooks { action } => cmd_hooks(action),
+        Command::Config { action } => cmd_config(action),
         Command::Bootstrap { verify_layout } => cmd_bootstrap(verify_layout),
         Command::ApplyPendingRestarts { assume_yes } => cmd_apply_pending_restarts(assume_yes),
         Command::Cascade {
@@ -1592,23 +1593,24 @@ fn print_report(report: &orchestrator::Report) {
     if !report.hook_failures.is_empty() {
         eprintln!(
             "post-activation hooks need attention: {}",
-            report
-                .hook_failures
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            report.hook_failures.join(", ")
         );
     }
 }
 
-fn hook_failure_result(failed: &[pkg_core::HookOperation]) -> PkgResult<()> {
+fn hook_failure_result(failed: &[String]) -> PkgResult<()> {
     if failed.is_empty() {
         return Ok(());
     }
+    if failed.iter().any(|key| key == "imported-config") {
+        return Err(PkgError::Build(format!(
+            "package state committed, but hooks failed: {}; inspect `pkg hooks status` and retry with `pkg hooks retry`; for imported-config, fix /etc/pkg/config.d and run `pkg config apply`",
+            failed.join(", ")
+        )));
+    }
     Err(PkgError::Build(format!(
         "package state committed, but hooks failed: {}; inspect `pkg hooks status` and retry with `pkg hooks retry`",
-        failed.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        failed.join(", ")
     )))
 }
 
@@ -1689,7 +1691,7 @@ fn cmd_remove(name: &str, recursive: bool, force: bool, assume_yes: bool) -> Pkg
         )
     })?;
     println!("removed {}", listing.join(", "));
-    let failed = pkg_build::hooks::run_hooks(&conn, &activation.hooks)?;
+    let failed = pkg_build::hooks::run_hook_plan(&conn, &activation.hooks, true)?;
     hook_failure_result(&failed)
 }
 
@@ -1726,7 +1728,7 @@ fn cmd_autoremove(assume_yes: bool) -> PkgResult<()> {
             None,
         )
     })?;
-    let failed = pkg_build::hooks::run_hooks(&conn, &activation.hooks)?;
+    let failed = pkg_build::hooks::run_hook_plan(&conn, &activation.hooks, true)?;
     hook_failure_result(&failed)
 }
 
@@ -1857,7 +1859,7 @@ fn cmd_undo(
     for note in &report.notes {
         println!("note: {note}");
     }
-    let failed = pkg_build::hooks::run_hooks(&conn, &report.hooks)?;
+    let failed = pkg_build::hooks::run_hook_plan(&conn, &report.hooks, false)?;
     hook_failure_result(&failed)
 }
 
@@ -3323,6 +3325,7 @@ fn env_create(name: &str, from: Option<&str>) -> PkgResult<()> {
 
     let mut lock_lines = Vec::new();
     let mut ops = Vec::new();
+    let mut env_trees = Vec::new();
     let mut missing = Vec::new();
     for pkg in &wanted {
         match installed.iter().find(|p| p.name == pkg.name) {
@@ -3340,6 +3343,20 @@ fn env_create(name: &str, from: Option<&str>) -> PkgResult<()> {
                     .find(|p| p.is_dir())
                     .ok_or_else(|| PkgError::NotFound(format!("store dir {dir_name} missing")))?;
                 ops.extend(staging::plan_activation_ops(&store_dir, &root)?);
+                let opt_tag = row
+                    .opt_tag
+                    .parse::<OptTag>()
+                    .map_err(|e| PkgError::Db(format!("invalid opt_tag for {}: {e}", row.name)))?;
+                env_trees.push((
+                    Identity {
+                        name: row.name.clone(),
+                        version: row.version.clone(),
+                        abi_tag: row.abi_tag,
+                        opt_tag,
+                        arch: row.arch,
+                    },
+                    store_dir,
+                ));
                 lock_lines.push(dir_name);
             }
             None => missing.push(pkg.name.clone()),
@@ -3355,6 +3372,12 @@ fn env_create(name: &str, from: Option<&str>) -> PkgResult<()> {
     }
     staging::with_old_targets(&mut ops);
     staging::apply_symlink_ops(&ops)?;
+    pkg_build::conffile::apply_conffiles_for_set(
+        &root,
+        &env_trees,
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+    )?;
     fs::write(root.join("lock.txt"), lock_lines.join("\n") + "\n").map_err(PkgError::Io)?;
     println!(
         "env {name}: materialized {} links for {} packages",
@@ -3941,7 +3964,7 @@ fn cmd_hooks(action: HooksAction) -> PkgResult<()> {
         HooksAction::Status => {
             let _lock = lock_shared()?;
             let conn = open_db()?;
-            let failures = queries::list_hook_failures(&conn)?;
+            let failures = queries::list_hook_failure_rows(&conn)?;
             if failures.is_empty() {
                 println!("no failed hooks");
                 return Ok(());
@@ -3949,7 +3972,7 @@ fn cmd_hooks(action: HooksAction) -> PkgResult<()> {
             for failure in failures {
                 println!(
                     "{}: {} attempt(s), last failed at {}\n  log: {}\n  error: {}",
-                    failure.operation,
+                    failure.key,
                     failure.attempts,
                     failure.last_failed_at,
                     failure.log_path,
@@ -3961,12 +3984,96 @@ fn cmd_hooks(action: HooksAction) -> PkgResult<()> {
         HooksAction::Retry => {
             let _lock = lock_exclusive()?;
             let conn = open_db()?;
-            let operations = queries::list_hook_failures(&conn)?
-                .into_iter()
-                .map(|failure| failure.operation)
-                .collect();
-            let failed = pkg_build::hooks::run_hooks(&conn, &operations)?;
+            let mut retry_plan = pkg_build::hooks::HookPlan::default();
+            let mut extra_failed = Vec::new();
+            for row in queries::list_hook_failure_rows(&conn)? {
+                if row.declaration.is_empty() {
+                    match row.key.parse::<pkg_core::HookOperation>() {
+                        Ok(operation) => {
+                            retry_plan.operations.insert(operation);
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "pkg: warning: hook failure '{}' has no stored declaration and is not a cache operation; fix package recipes and run a normal package transaction to resolve conflicting declarations",
+                                row.key
+                            );
+                            extra_failed.push(row.key);
+                        }
+                    }
+                } else {
+                    match pkg_core::manifest::HookItem::from_declaration_toml(&row.declaration) {
+                        Ok(item) => retry_plan.insert_item_with_origin(item, &row.key),
+                        Err(e) => {
+                            eprintln!(
+                                "pkg: warning: stored declaration for hook failure '{}' is invalid ({e}); leaving row unresolved and retrying remaining hooks",
+                                row.key
+                            );
+                            extra_failed.push(row.key);
+                        }
+                    }
+                }
+            }
+            let mut failed = pkg_build::hooks::run_hook_plan(&conn, &retry_plan, false)?;
+            failed.extend(extra_failed);
+            failed.sort();
+            failed.dedup();
             hook_failure_result(&failed)
+        }
+    }
+}
+
+fn cmd_config(action: ConfigAction) -> PkgResult<()> {
+    match action {
+        ConfigAction::Apply => {
+            let _lock = lock_exclusive()?;
+            let conn = open_db()?;
+            let root = pkg_core::paths::root();
+            let specs = pkg_build::config_files::load_and_validate_config_specs(root)?;
+            let report = pkg_build::config_files::apply_config_specs(root, &specs, true);
+            let active_files = pkg_build::staging::active_conffile_file_map(&conn, &store_roots())?;
+            let current_import_paths: BTreeSet<String> =
+                specs.iter().map(|spec| spec.path.clone()).collect();
+            pkg_build::staging::reconcile_imported_conffile_tracking(
+                &conn,
+                &active_files,
+                &current_import_paths,
+            )?;
+            for spec in &specs {
+                let target = root.join(spec.path.trim_start_matches('/'));
+                let matches_live = fs::read(&target)
+                    .map(|bytes| bytes == spec.content.as_bytes())
+                    .unwrap_or(false);
+                if matches_live {
+                    let hash = {
+                        let digest = Sha256::digest(spec.content.as_bytes());
+                        let mut hex = String::with_capacity(digest.len() * 2);
+                        for byte in digest {
+                            use std::fmt::Write as _;
+                            let _ = write!(hex, "{byte:02x}");
+                        }
+                        hex
+                    };
+                    conn.execute(
+                        "UPDATE conffile_state SET original_hash = ?1 WHERE path = ?2",
+                        rusqlite::params![hash, spec.path],
+                    )
+                    .map_err(|e| PkgError::Db(e.to_string()))?;
+                }
+            }
+            for path in &report.applied_paths {
+                println!("applied {path}");
+            }
+            for service in &report.restarted_services {
+                println!("restarted {service}");
+            }
+            if !report.failures.is_empty() {
+                return Err(PkgError::Build(format!(
+                    "config apply had {} failure(s): {}",
+                    report.failures.len(),
+                    report.failures.join("; ")
+                )));
+            }
+            Ok(())
         }
     }
 }

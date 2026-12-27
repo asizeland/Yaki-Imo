@@ -43,10 +43,13 @@ not create a separate patch package.
 
 ## Implemented: typed transaction hooks
 
-Packages need shared maintenance operations after their files change. Examples
-include rebuilding font, MIME, and icon caches and refreshing the dynamic
-loader cache. Users, groups, service registration, initramfs generation, and
-arbitrary maintainer commands are not part of the initial implementation.
+Packages need shared maintenance and state operations after their files change. Examples
+include rebuilding font, MIME, and icon caches, refreshing the dynamic
+loader cache, and (added by the post-v15 config & hooks amendment, spec §7.12.1)
+ensuring declared groups/users exist and managing OpenRC runlevel enablement links
+via `[[hooks.openrc_services]]`. Live daemon start/stop/restart inside hooks, Simmer
+candidate apply, initramfs generation, and arbitrary maintainer shell commands
+remain outside the typed hook operation set.
 
 Recipes declare operations, not shell commands:
 

@@ -33,6 +33,8 @@
 pub mod build_system;
 pub mod cache;
 pub mod cascade;
+pub mod conffile;
+pub mod config_files;
 pub mod debug_shell;
 pub mod dkms;
 pub mod glibc;

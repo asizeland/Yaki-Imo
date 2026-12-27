@@ -539,8 +539,8 @@ pub struct Report {
     pub failed: Vec<FailedBuild>,
     pub blocked: Vec<String>,
     pub pruned: Vec<String>,
-    pub hooks: BTreeSet<pkg_core::HookOperation>,
-    pub hook_failures: Vec<pkg_core::HookOperation>,
+    pub hooks: crate::hooks::HookPlan,
+    pub hook_failures: Vec<String>,
     /// Wall time of the whole plan.
     pub wall: Duration,
     /// §4.6(2) notices ("took 5.2× its median"), display-only.
@@ -981,7 +981,22 @@ pub fn execute_plan(conn: &Connection, plan: &BuildPlan, cfg: &SchedConfig) -> P
         }
     }
 
-    report.hook_failures = crate::hooks::run_hooks(conn, &report.hooks)?;
+    let mut final_items = BTreeSet::new();
+    let mut final_origins: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (identity, _) in staging::ActivationSet::current(conn)?.members.values() {
+        let store_dir = staging::store_root_for(identity.arch, &cfg.store_roots)?
+            .join(identity.store_dir_name());
+        if store_dir.is_dir() {
+            let plan = crate::hooks::hook_plan_in_store(&store_dir)?;
+            final_items.extend(plan.items);
+            for (key, packages) in plan.origins {
+                final_origins.entry(key).or_default().extend(packages);
+            }
+        }
+    }
+    report.hooks.items = final_items;
+    report.hooks.origins = final_origins;
+    report.hook_failures = crate::hooks::run_hook_plan(conn, &report.hooks, true)?;
     crate::dkms::reconcile_after_plan(conn, cfg, &mut report, &kernels_before);
     report.wall = wall_clock.elapsed();
     Ok(report)
@@ -1518,7 +1533,7 @@ fn handle_worker_done(
             );
             match outcome {
                 Ok(activation) => {
-                    report.hooks.extend(activation.hooks);
+                    report.hooks.extend(&activation.hooks);
                     // Post-activation recording (§9.2.1, §7.7.2) and
                     // cascade narrowing both read the ACTIVATED tree:
                     // staging moved the pkgdir into the store.

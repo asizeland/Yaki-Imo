@@ -139,7 +139,7 @@ use rusqlite::Connection;
 ///
 /// Migration note (v5): schema v4 adds only `hook_failures`, so the normal
 /// `DDL` batch performs the v3-to-v4 migration before re-stamping.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 // NOTE on two deliberate storage choices in this DDL:
 //
@@ -217,6 +217,10 @@ CREATE TABLE IF NOT EXISTS conffile_state (
     path TEXT PRIMARY KEY,
     package_id INTEGER NOT NULL REFERENCES packages(id),
     original_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS imported_config_paths (
+    path TEXT PRIMARY KEY
 );
 
 CREATE TABLE IF NOT EXISTS glibc_pending (
@@ -331,17 +335,13 @@ CREATE TABLE IF NOT EXISTS link_interface (
 -- Current failed typed hook operations. Presence means the operation still
 -- needs a successful retry; hook failures never roll back package state.
 CREATE TABLE IF NOT EXISTS hook_failures (
-    operation TEXT PRIMARY KEY CHECK (
-        operation IN (
-            'ldconfig', 'font-cache', 'mime-cache', 'icon-cache',
-            'desktop-database', 'glib-schemas'
-        )
-    ),
+    operation TEXT PRIMARY KEY,
     first_failed_at INTEGER NOT NULL,
     last_failed_at INTEGER NOT NULL,
     attempts INTEGER NOT NULL CHECK (attempts > 0),
     log_path TEXT NOT NULL,
-    error_summary TEXT NOT NULL
+    error_summary TEXT NOT NULL,
+    declaration TEXT NOT NULL DEFAULT ''
 );
 "#;
 
@@ -390,6 +390,7 @@ pub fn init_schema(conn: &Connection) -> PkgResult<()> {
             if v < 3 {
                 migrate_v1v2_to_v3(conn)?;
             }
+            migrate_to_v5_hook_failures(conn)?;
             conn.execute(
                 "UPDATE schema_meta SET version = ?1 WHERE id = 1",
                 [SCHEMA_VERSION],
@@ -488,6 +489,59 @@ fn migrate_v1v2_to_v3(conn: &Connection) -> PkgResult<()> {
         return Err(PkgError::Db(format!(
             "v3 migration left {violations} foreign-key violation(s); \
              the source database's references were already inconsistent"
+        )));
+    }
+    Ok(())
+}
+
+fn migrate_to_v5_hook_failures(conn: &Connection) -> PkgResult<()> {
+    let columns = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(hook_failures)")
+            .map_err(|e| PkgError::Db(e.to_string()))?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| PkgError::Db(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| PkgError::Db(e.to_string()))?;
+        names
+    };
+
+    if !columns.iter().any(|name| name == "declaration") {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             BEGIN IMMEDIATE;
+
+             ALTER TABLE hook_failures RENAME TO hook_failures_pre_v5;
+             CREATE TABLE hook_failures (
+                 operation TEXT PRIMARY KEY,
+                 first_failed_at INTEGER NOT NULL,
+                 last_failed_at INTEGER NOT NULL,
+                 attempts INTEGER NOT NULL CHECK (attempts > 0),
+                 log_path TEXT NOT NULL,
+                 error_summary TEXT NOT NULL,
+                 declaration TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO hook_failures
+                 (operation, first_failed_at, last_failed_at, attempts, log_path, error_summary, declaration)
+             SELECT operation, first_failed_at, last_failed_at, attempts, log_path, error_summary, ''
+             FROM hook_failures_pre_v5;
+             DROP TABLE hook_failures_pre_v5;
+
+             COMMIT;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    }
+
+    let violations: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    if violations > 0 {
+        return Err(PkgError::Db(format!(
+            "schema v5 hook_failures migration left {violations} foreign-key violation(s)"
         )));
     }
     Ok(())
@@ -820,6 +874,17 @@ pub struct HookFailure {
     pub error_summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookFailureRow {
+    pub key: String,
+    pub first_failed_at: i64,
+    pub last_failed_at: i64,
+    pub attempts: i64,
+    pub log_path: String,
+    pub error_summary: String,
+    pub declaration: String,
+}
+
 // Note: `alternative_prefs` has no dedicated row type here. Its shape —
 // a virtual name paired with a preferred provider — is exactly
 // `pkg_core::AlternativePreference` (`virtual_pkg.rs`), so `queries.rs`
@@ -856,6 +921,7 @@ mod tests {
             "virtual_providers",
             "alternative_prefs",
             "conffile_state",
+            "imported_config_paths",
             "glibc_pending",
             // v4 tables (spec v14)
             "package_options",
@@ -890,7 +956,7 @@ mod tests {
         let conn = fresh_db();
         init_schema(&conn).unwrap();
         assert_eq!(current_schema_version(&conn).unwrap(), Some(SCHEMA_VERSION));
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
     }
 
     #[test]
@@ -905,7 +971,7 @@ mod tests {
 
         init_schema(&conn).unwrap();
 
-        assert_eq!(current_schema_version(&conn).unwrap(), Some(4));
+        assert_eq!(current_schema_version(&conn).unwrap(), Some(5));
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'hook_failures'",
@@ -914,6 +980,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn init_schema_migrates_v4_hook_failures_preserving_rows() {
+        let conn = fresh_db();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE hook_failures;
+             CREATE TABLE hook_failures (
+                 operation TEXT PRIMARY KEY CHECK (
+                     operation IN (
+                         'ldconfig', 'font-cache', 'mime-cache', 'icon-cache',
+                         'desktop-database', 'glib-schemas'
+                     )
+                 ),
+                 first_failed_at INTEGER NOT NULL,
+                 last_failed_at INTEGER NOT NULL,
+                 attempts INTEGER NOT NULL CHECK (attempts > 0),
+                 log_path TEXT NOT NULL,
+                 error_summary TEXT NOT NULL
+             );
+             INSERT INTO hook_failures
+                 (operation, first_failed_at, last_failed_at, attempts, log_path, error_summary)
+             VALUES ('font-cache', 10, 20, 3, '/var/log/pkg/hook-font-cache.log', 'fc failed'),
+                    ('ldconfig', 5, 5, 1, '/var/log/pkg/hook-ldconfig.log', 'ld failed');
+             UPDATE schema_meta SET version = 4 WHERE id = 1;",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+
+        assert_eq!(current_schema_version(&conn).unwrap(), Some(5));
+        let rows = conn
+            .prepare(
+                "SELECT operation, first_failed_at, last_failed_at, attempts, log_path, error_summary, declaration
+                 FROM hook_failures ORDER BY operation",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            (
+                "font-cache".to_string(),
+                10,
+                20,
+                3,
+                "/var/log/pkg/hook-font-cache.log".to_string(),
+                "fc failed".to_string(),
+                String::new(),
+            )
+        );
+        assert_eq!(rows[1].0, "ldconfig");
+        assert_eq!(rows[1].6, "");
+
+        let violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
+
+        conn.execute(
+            "INSERT INTO hook_failures
+                 (operation, first_failed_at, last_failed_at, attempts, log_path, error_summary, declaration)
+             VALUES ('group:sshd', 30, 30, 1, '/var/log/pkg/hook-group_sshd.log', 'failed', 'verb = \"group\"')",
+            [],
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        let preserved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hook_failures WHERE operation = 'font-cache' AND attempts = 3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved, 1);
     }
 
     #[test]

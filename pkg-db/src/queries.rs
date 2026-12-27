@@ -103,8 +103,9 @@ use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 
 use crate::{
-    BuildHistoryRow, DependencyKind, GenerationKind, GenerationPackageRow, GenerationRow,
-    HookFailure, LinkInterfaceRow, PackageOptionRow, PackageRow, ProvenanceRow, SCHEMA_VERSION,
+    BuildHistoryRow, ConffileRow, DependencyKind, GenerationKind, GenerationPackageRow,
+    GenerationRow, HookFailure, HookFailureRow, LinkInterfaceRow, PackageOptionRow, PackageRow,
+    ProvenanceRow, SCHEMA_VERSION,
 };
 
 /// Pending-flag protocol version recorded in `glibc_pending.protocol`.
@@ -814,44 +815,26 @@ pub fn pkg_clean_glibc_guard(conn: &Connection, running_version: &Version) -> Re
 // hook_failures (schema v4)
 // ---------------------------------------------------------------------
 
-fn map_hook_failure_row(row: &Row) -> rusqlite::Result<HookFailure> {
-    let operation: String = row.get("operation")?;
-    let operation = operation.parse::<HookOperation>().map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })?;
-    Ok(HookFailure {
-        operation,
-        first_failed_at: row.get("first_failed_at")?,
-        last_failed_at: row.get("last_failed_at")?,
-        attempts: row.get("attempts")?,
-        log_path: row.get("log_path")?,
-        error_summary: row.get("error_summary")?,
-    })
-}
-
-/// Outstanding hook failures in [`HookOperation::ALL`] order.
 pub fn list_hook_failures(conn: &Connection) -> PkgResult<Vec<HookFailure>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT operation, first_failed_at, last_failed_at, attempts, log_path, error_summary
-             FROM hook_failures",
-        )
-        .map_err(|e| PkgError::Db(e.to_string()))?;
-    let rows = stmt
-        .query_map([], map_hook_failure_row)
-        .map_err(|e| PkgError::Db(e.to_string()))?;
-    let mut failures = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| PkgError::Db(e.to_string()))?;
+    let mut failures: Vec<HookFailure> = list_hook_failure_rows(conn)?
+        .into_iter()
+        .filter(|row| row.declaration.is_empty())
+        .filter_map(|row| {
+            let operation = row.key.parse::<HookOperation>().ok()?;
+            Some(HookFailure {
+                operation,
+                first_failed_at: row.first_failed_at,
+                last_failed_at: row.last_failed_at,
+                attempts: row.attempts,
+                log_path: row.log_path,
+                error_summary: row.error_summary,
+            })
+        })
+        .collect();
     failures.sort_by_key(|failure| failure.operation);
     Ok(failures)
 }
 
-/// Records a failed operation, or updates its outstanding failure state.
-/// The first timestamp and attempt count survive subsequent failures.
-///
-/// Lock precondition (§9.4): mutating; the caller must hold the exclusive
-/// `/var/lib/pkg/lock` for the enclosing critical section.
 pub fn upsert_hook_failure(
     conn: &Connection,
     operation: HookOperation,
@@ -859,32 +842,172 @@ pub fn upsert_hook_failure(
     log_path: &str,
     error_summary: &str,
 ) -> PkgResult<()> {
+    upsert_hook_failure_key(
+        conn,
+        &operation.to_string(),
+        "",
+        failed_at,
+        log_path,
+        error_summary,
+    )
+}
+
+pub fn clear_hook_failure(conn: &Connection, operation: HookOperation) -> PkgResult<()> {
+    clear_hook_failure_key(conn, &operation.to_string())
+}
+
+fn map_hook_failure_key_row(row: &Row) -> rusqlite::Result<HookFailureRow> {
+    Ok(HookFailureRow {
+        key: row.get("operation")?,
+        first_failed_at: row.get("first_failed_at")?,
+        last_failed_at: row.get("last_failed_at")?,
+        attempts: row.get("attempts")?,
+        log_path: row.get("log_path")?,
+        error_summary: row.get("error_summary")?,
+        declaration: row.get("declaration")?,
+    })
+}
+
+fn hook_failure_rank(key: &str) -> (u8, usize) {
+    if key.starts_with("group:") {
+        (0, 0)
+    } else if key.starts_with("user:") {
+        (1, 0)
+    } else if key.starts_with("openrc-service:") {
+        (2, 0)
+    } else if let Ok(operation) = key.parse::<HookOperation>() {
+        let rank = HookOperation::ALL
+            .iter()
+            .position(|candidate| *candidate == operation)
+            .unwrap_or(0);
+        (3, rank)
+    } else {
+        (4, 0)
+    }
+}
+
+pub fn list_hook_failure_rows(conn: &Connection) -> PkgResult<Vec<HookFailureRow>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT operation, first_failed_at, last_failed_at, attempts, log_path, error_summary, declaration
+             FROM hook_failures",
+        )
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    let rows = stmt
+        .query_map([], map_hook_failure_key_row)
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    let mut failures = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    failures.sort_by(|a, b| {
+        (hook_failure_rank(&a.key), &a.key).cmp(&(hook_failure_rank(&b.key), &b.key))
+    });
+    Ok(failures)
+}
+
+pub fn upsert_hook_failure_key(
+    conn: &Connection,
+    key: &str,
+    declaration: &str,
+    failed_at: i64,
+    log_path: &str,
+    error_summary: &str,
+) -> PkgResult<()> {
     conn.execute(
         "INSERT INTO hook_failures
-             (operation, first_failed_at, last_failed_at, attempts, log_path, error_summary)
-         VALUES (?1, ?2, ?2, 1, ?3, ?4)
+             (operation, first_failed_at, last_failed_at, attempts, log_path, error_summary, declaration)
+         VALUES (?1, ?2, ?2, 1, ?3, ?4, ?5)
          ON CONFLICT(operation) DO UPDATE SET
              last_failed_at = excluded.last_failed_at,
              attempts = hook_failures.attempts + 1,
              log_path = excluded.log_path,
-             error_summary = excluded.error_summary",
-        params![operation.to_string(), failed_at, log_path, error_summary],
+             error_summary = excluded.error_summary,
+             declaration = excluded.declaration",
+        params![key, failed_at, log_path, error_summary, declaration],
     )
     .map_err(|e| PkgError::Db(e.to_string()))?;
     Ok(())
 }
 
-/// Clears an operation's outstanding failure after a successful run.
-/// Clearing an operation with no recorded failure is a no-op.
-///
-/// Lock precondition (§9.4): mutating; the caller must hold the exclusive
-/// `/var/lib/pkg/lock` for the enclosing critical section.
-pub fn clear_hook_failure(conn: &Connection, operation: HookOperation) -> PkgResult<()> {
+pub fn clear_hook_failure_key(conn: &Connection, key: &str) -> PkgResult<()> {
+    conn.execute("DELETE FROM hook_failures WHERE operation = ?1", [key])
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    Ok(())
+}
+
+pub fn list_conffile_state(conn: &Connection) -> PkgResult<Vec<ConffileRow>> {
+    let mut stmt = conn
+        .prepare("SELECT package_id, path, original_hash FROM conffile_state ORDER BY path")
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ConffileRow {
+                package_id: row.get("package_id")?,
+                path: row.get("path")?,
+                original_hash: row.get("original_hash")?,
+            })
+        })
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| PkgError::Db(e.to_string()))
+}
+
+pub fn upsert_conffile_state(
+    conn: &Connection,
+    path: &str,
+    package_id: i64,
+    original_hash: &str,
+) -> PkgResult<()> {
     conn.execute(
-        "DELETE FROM hook_failures WHERE operation = ?1",
-        [operation.to_string()],
+        "INSERT INTO conffile_state (path, package_id, original_hash)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(path) DO UPDATE SET
+             package_id = excluded.package_id,
+             original_hash = excluded.original_hash",
+        params![path, package_id, original_hash],
     )
     .map_err(|e| PkgError::Db(e.to_string()))?;
+    Ok(())
+}
+
+pub fn delete_conffile_state(conn: &Connection, path: &str) -> PkgResult<()> {
+    conn.execute("DELETE FROM conffile_state WHERE path = ?1", [path])
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    Ok(())
+}
+
+pub fn delete_conffile_state_by_package(conn: &Connection, package_id: i64) -> PkgResult<()> {
+    conn.execute(
+        "DELETE FROM conffile_state WHERE package_id = ?1",
+        [package_id],
+    )
+    .map_err(|e| PkgError::Db(e.to_string()))?;
+    Ok(())
+}
+
+pub fn list_imported_config_paths(conn: &Connection) -> PkgResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT path FROM imported_config_paths ORDER BY path")
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(|e| PkgError::Db(e.to_string()))?;
+    rows.collect::<Result<Vec<String>, _>>()
+        .map_err(|e| PkgError::Db(e.to_string()))
+}
+
+pub fn insert_imported_config_path(conn: &Connection, path: &str) -> PkgResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO imported_config_paths (path) VALUES (?1)",
+        [path],
+    )
+    .map_err(|e| PkgError::Db(e.to_string()))?;
+    Ok(())
+}
+
+pub fn delete_imported_config_path(conn: &Connection, path: &str) -> PkgResult<()> {
+    conn.execute("DELETE FROM imported_config_paths WHERE path = ?1", [path])
+        .map_err(|e| PkgError::Db(e.to_string()))?;
     Ok(())
 }
 
@@ -2057,15 +2180,15 @@ mod tests {
     }
 
     #[test]
-    fn hook_failure_schema_rejects_unknown_operations_and_zero_attempts() {
+    fn hook_failure_schema_accepts_parameterized_keys_and_rejects_zero_attempts() {
         let conn = fresh_db();
-        let unknown = conn.execute(
+        let arbitrary = conn.execute(
             "INSERT INTO hook_failures
                  (operation, first_failed_at, last_failed_at, attempts, log_path, error_summary)
-             VALUES ('unknown', 1, 1, 1, '/log', 'failed')",
+             VALUES ('group:sshd', 1, 1, 1, '/log', 'failed')",
             [],
         );
-        assert!(unknown.is_err());
+        assert!(arbitrary.is_ok());
 
         let zero_attempts = conn.execute(
             "INSERT INTO hook_failures
@@ -2074,6 +2197,122 @@ mod tests {
             [],
         );
         assert!(zero_attempts.is_err());
+    }
+
+    #[test]
+    fn parameterized_hook_failure_rows_coexist_with_legacy_queries() {
+        let conn = fresh_db();
+        upsert_hook_failure(&conn, HookOperation::FontCache, 50, "/logs/fc", "fc failed").unwrap();
+        upsert_hook_failure(&conn, HookOperation::Ldconfig, 40, "/logs/ld", "ld failed").unwrap();
+        let group_decl = "verb = \"group\"\nname = \"sshd\"\n";
+        upsert_hook_failure_key(
+            &conn,
+            "group:sshd",
+            group_decl,
+            100,
+            "/var/log/pkg/hook-group_sshd.log",
+            "group failed",
+        )
+        .unwrap();
+        upsert_hook_failure_key(
+            &conn,
+            "group:sshd",
+            group_decl,
+            120,
+            "/var/log/pkg/hook-group_sshd.log",
+            "group failed again",
+        )
+        .unwrap();
+        upsert_hook_failure_key(
+            &conn,
+            "user:sshd",
+            "verb = \"user\"\n",
+            90,
+            "/logs/user",
+            "user failed",
+        )
+        .unwrap();
+        upsert_hook_failure_key(
+            &conn,
+            "openrc-service:sshd:default",
+            "verb = \"openrc-service\"\n",
+            80,
+            "/logs/svc",
+            "service failed",
+        )
+        .unwrap();
+
+        let rows = list_hook_failure_rows(&conn).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
+            vec![
+                "group:sshd",
+                "user:sshd",
+                "openrc-service:sshd:default",
+                "ldconfig",
+                "font-cache",
+            ]
+        );
+        assert_eq!(rows[0].attempts, 2);
+        assert_eq!(rows[0].first_failed_at, 100);
+        assert_eq!(rows[0].last_failed_at, 120);
+        assert_eq!(rows[0].declaration, group_decl);
+        assert_eq!(rows[3].declaration, "");
+
+        let legacy = list_hook_failures(&conn).unwrap();
+        assert_eq!(
+            legacy.iter().map(|row| row.operation).collect::<Vec<_>>(),
+            vec![HookOperation::Ldconfig, HookOperation::FontCache]
+        );
+
+        clear_hook_failure_key(&conn, "group:sshd").unwrap();
+        clear_hook_failure_key(&conn, "group:sshd").unwrap();
+        clear_hook_failure(&conn, HookOperation::Ldconfig).unwrap();
+        let remaining = list_hook_failure_rows(&conn).unwrap();
+        assert_eq!(remaining.len(), 3);
+        assert!(remaining.iter().all(|row| row.key != "group:sshd"));
+    }
+
+    #[test]
+    fn conffile_state_crud_and_foreign_keys() {
+        let conn = fresh_db();
+        let pkg = insert_package(&conn, &test_id("ffmpeg"), Track::Source, 0, true).unwrap();
+        assert!(upsert_conffile_state(&conn, "/etc/bad.conf", 999_999, "bad").is_err());
+
+        upsert_conffile_state(&conn, "/etc/b.conf", pkg, "hash-b").unwrap();
+        upsert_conffile_state(&conn, "/etc/a.conf", pkg, "hash-a").unwrap();
+        let rows = list_conffile_state(&conn).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ConffileRow {
+                    package_id: pkg,
+                    path: "/etc/a.conf".into(),
+                    original_hash: "hash-a".into(),
+                },
+                ConffileRow {
+                    package_id: pkg,
+                    path: "/etc/b.conf".into(),
+                    original_hash: "hash-b".into(),
+                },
+            ]
+        );
+
+        upsert_conffile_state(&conn, "/etc/a.conf", pkg, "hash-a2").unwrap();
+        assert_eq!(
+            list_conffile_state(&conn).unwrap()[0].original_hash,
+            "hash-a2"
+        );
+        assert!(conn
+            .execute("DELETE FROM packages WHERE id = ?1", [pkg])
+            .is_err());
+
+        delete_conffile_state(&conn, "/etc/b.conf").unwrap();
+        assert_eq!(list_conffile_state(&conn).unwrap().len(), 1);
+        delete_conffile_state_by_package(&conn, pkg).unwrap();
+        assert!(list_conffile_state(&conn).unwrap().is_empty());
+        conn.execute("DELETE FROM packages WHERE id = ?1", [pkg])
+            .unwrap();
     }
 
     // ---- v4: opt_tag identity ----
@@ -2520,5 +2759,24 @@ mod tests {
         );
         let names: Vec<&str> = cascade.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["openssl", "curl", "openssl"]);
+    }
+
+    #[test]
+    fn imported_config_paths_helpers_roundtrip() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init_schema(&conn).unwrap();
+        assert!(list_imported_config_paths(&conn).unwrap().is_empty());
+        insert_imported_config_path(&conn, "/etc/b.conf").unwrap();
+        insert_imported_config_path(&conn, "/etc/a.conf").unwrap();
+        insert_imported_config_path(&conn, "/etc/a.conf").unwrap();
+        assert_eq!(
+            list_imported_config_paths(&conn).unwrap(),
+            vec!["/etc/a.conf".to_string(), "/etc/b.conf".to_string()]
+        );
+        delete_imported_config_path(&conn, "/etc/a.conf").unwrap();
+        assert_eq!(
+            list_imported_config_paths(&conn).unwrap(),
+            vec!["/etc/b.conf".to_string()]
+        );
     }
 }

@@ -46,7 +46,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use pkg_core::{Arch, HookOperation, Identity, PkgError, PkgResult, Track};
+use pkg_core::{Arch, Identity, PkgError, PkgResult, Track};
 use pkg_db::queries;
 use pkg_db::schema::{GenerationKind, GenerationPackageRow, GenerationRow, SCHEMA_VERSION};
 use rusqlite::{Connection, OptionalExtension};
@@ -205,6 +205,14 @@ pub fn plan_directory_ops(store_dir: &Path, fhs_root: &Path) -> PkgResult<Vec<Di
 /// `fhs_root` (`/` for the system; an env root for `pkg env`). Every real
 /// directory and every file/symlink has an entry, sorted by physical path.
 pub fn plan_activation_ops(store_dir: &Path, fhs_root: &Path) -> PkgResult<Vec<SymlinkOp>> {
+    plan_activation_ops_inner(store_dir, fhs_root, false)
+}
+
+fn plan_activation_ops_inner(
+    store_dir: &Path,
+    fhs_root: &Path,
+    include_conffile_links: bool,
+) -> PkgResult<Vec<SymlinkOp>> {
     let mut ops = Vec::new();
     let mut stack = vec![store_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -239,6 +247,13 @@ pub fn plan_activation_ops(store_dir: &Path, fhs_root: &Path) -> PkgResult<Vec<S
                 });
                 stack.push(path);
             } else {
+                if !include_conffile_links
+                    && ftype.is_file()
+                    && (crate::conffile::is_conffile_store_rel(rel)
+                        || crate::conffile::is_ld_so_cache_rel(rel))
+                {
+                    continue;
+                }
                 // Plan at the link's PHYSICAL location: the relative
                 // target must resolve from the directory the kernel
                 // actually sees (usrmerge symlinked parents), not the
@@ -275,7 +290,7 @@ pub fn with_old_targets(ops: &mut [SymlinkOp]) {
 /// links written with absolute targets (pre-relative-target pkg builds)
 /// still deactivate cleanly.
 pub fn plan_deactivation_ops(store_dir: &Path, fhs_root: &Path) -> PkgResult<Vec<SymlinkOp>> {
-    let planned = plan_activation_ops(store_dir, fhs_root)?;
+    let planned = plan_activation_ops_inner(store_dir, fhs_root, true)?;
     let mut ops = Vec::new();
     for mut op in planned {
         if op.directory_mode.is_some() {
@@ -674,15 +689,38 @@ where
         )));
     }
 
-    let mut hooks = BTreeSet::new();
+    let fhs_root = pkg_core::paths::root().to_path_buf();
+    let mut hooks = crate::hooks::HookPlan::default();
     for identity in activate
         .iter()
         .chain(deactivate.iter().map(|(identity, _)| identity))
     {
         let root = store_root_for(identity.arch, store_roots)?;
-        hooks.extend(crate::hooks::hooks_in_store(
-            &root.join(identity.store_dir_name()),
-        )?);
+        let store_dir = root.join(identity.store_dir_name());
+        if store_dir.is_dir() {
+            let plan = crate::hooks::hook_plan_in_store(&store_dir)?;
+            hooks.operations.extend(plan.operations);
+        }
+    }
+    for (identity, _) in target.members.values() {
+        let root = store_root_for(identity.arch, store_roots)?;
+        let store_dir = root.join(identity.store_dir_name());
+        if store_dir.is_dir() {
+            let plan = crate::hooks::hook_plan_in_store(&store_dir)?;
+            for item in plan.items {
+                hooks.insert_item_with_origin(item, &identity.name);
+            }
+        }
+    }
+    for (identity, _) in &deactivate {
+        let root = store_root_for(identity.arch, store_roots)?;
+        let store_dir = root.join(identity.store_dir_name());
+        if store_dir.is_dir() {
+            let outgoing = crate::hooks::hook_plan_in_store(&store_dir)?;
+            hooks
+                .remove_openrc_links
+                .extend(collect_enabled_openrc_links(&outgoing.items));
+        }
     }
 
     // (2) Real directories first, then symlink swaps. Deactivation is
@@ -691,17 +729,101 @@ where
     for identity in &activate {
         let root = store_root_for(identity.arch, store_roots)?;
         let store_dir = root.join(identity.store_dir_name());
-        ops.extend(plan_activation_ops(&store_dir, pkg_core::paths::root())?);
+        ops.extend(plan_activation_ops(&store_dir, &fhs_root)?);
     }
     for (identity, _) in &deactivate {
         let root = store_root_for(identity.arch, store_roots)?;
         let store_dir = root.join(identity.store_dir_name());
         if store_dir.is_dir() {
-            ops.extend(plan_deactivation_ops(&store_dir, pkg_core::paths::root())?);
+            ops.extend(plan_deactivation_ops(&store_dir, &fhs_root)?);
         }
     }
     with_old_targets(&mut ops);
     apply_symlink_ops(&ops)?;
+
+    let mut active_trees = Vec::new();
+    for (identity, _) in target.members.values() {
+        let root = store_root_for(identity.arch, store_roots)?;
+        let store_dir = root.join(identity.store_dir_name());
+        if store_dir.is_dir() {
+            active_trees.push((identity.clone(), store_dir));
+        }
+    }
+    let active_conffile_files = conffile_file_map_for_trees(&active_trees)?;
+    let imported_paths = crate::config_files::import_config_paths(&fhs_root).unwrap_or_default();
+    reconcile_imported_conffile_tracking(conn, &active_conffile_files, &imported_paths)?;
+
+    let mut package_identities = BTreeMap::new();
+    for row in queries::list_installed_packages(conn)? {
+        let opt_tag = row
+            .opt_tag
+            .parse::<pkg_core::OptTag>()
+            .map_err(|e| PkgError::Db(format!("invalid opt_tag for package {}: {e}", row.id)))?;
+        package_identities.insert(
+            row.id,
+            Identity {
+                name: row.name,
+                version: row.version,
+                abi_tag: row.abi_tag,
+                opt_tag,
+                arch: row.arch,
+            },
+        );
+    }
+    let mut prior = BTreeMap::new();
+    for row in queries::list_conffile_state(conn)? {
+        if let Some(owner) = package_identities.get(&row.package_id) {
+            prior.insert(
+                row.path,
+                crate::conffile::PriorConffile {
+                    owner: owner.clone(),
+                    original_hash: row.original_hash,
+                },
+            );
+        }
+    }
+    let outcome = crate::conffile::apply_conffiles_for_set(
+        &fhs_root,
+        &active_trees,
+        &prior,
+        &imported_paths,
+    )?;
+    let crate::conffile::ConffileApplyOutcome {
+        entries: outcome_entries,
+        notes: outcome_notes,
+    } = outcome;
+    let mut still_active_paths: BTreeSet<String> = outcome_entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    still_active_paths.extend(imported_paths.iter().cloned());
+    crate::conffile::remove_unmodified_orphan_conffiles(&fhs_root, &still_active_paths, &prior)?;
+
+    let imported_owners = &active_conffile_files;
+    let mut entries_by_path: BTreeMap<String, crate::conffile::ConffileEntry> = outcome_entries
+        .into_iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect();
+    for path in &imported_paths {
+        if let Some((owner, store_file)) = imported_owners.get(path) {
+            let original_hash = match prior.get(path) {
+                Some(row) => row.original_hash.clone(),
+                None => sha256_hex(&fs::read(store_file)?),
+            };
+            entries_by_path.insert(
+                path.clone(),
+                crate::conffile::ConffileEntry {
+                    path: path.clone(),
+                    owner: owner.clone(),
+                    original_hash,
+                },
+            );
+        }
+    }
+    let all_entries: Vec<crate::conffile::ConffileEntry> = entries_by_path.into_values().collect();
+    for note in &outcome_notes {
+        eprintln!("pkg: note: {note}");
+    }
 
     // A just-activated package shipping sbin/ldconfig (glibc) means the
     // loader world changed: regenerate the live ld.so.cache from the
@@ -727,6 +849,8 @@ where
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| PkgError::Db(e.to_string()))?;
     let tx_result = (|| -> PkgResult<i64> {
+        conn.execute("DELETE FROM conffile_state", [])
+            .map_err(|e| PkgError::Db(e.to_string()))?;
         for (identity, _) in &deactivate {
             // `dependencies` references package ids through plain
             // (non-cascading) foreign keys, so both edge directions
@@ -792,6 +916,7 @@ where
                 explicit,
             )?;
         }
+        upsert_conffile_entries(conn, &all_entries)?;
         record_generation(conn)
     })();
     match tx_result {
@@ -819,7 +944,7 @@ pub struct ActivationReport {
     pub deactivated: Vec<String>,
     pub symlink_ops: usize,
     pub generation_id: i64,
-    pub hooks: BTreeSet<HookOperation>,
+    pub hooks: crate::hooks::HookPlan,
 }
 
 /// Per-package activation used by the orchestrator for a freshly built
@@ -856,10 +981,10 @@ pub fn activate_built_package(
         .members
         .get(&(identity.name.clone(), identity.arch))
         .is_some_and(|(cur, _)| cur == &identity);
-    let previous_hooks = if rebuild_in_place {
-        crate::hooks::hooks_in_store(&root.join(identity.store_dir_name()))?
+    let previous_plan = if rebuild_in_place {
+        crate::hooks::hook_plan_in_store(&root.join(identity.store_dir_name()))?
     } else {
-        BTreeSet::new()
+        crate::hooks::HookPlan::default()
     };
 
     stage_into_store(pkgdir, &identity, &root)?;
@@ -899,11 +1024,145 @@ pub fn activate_built_package(
         queries::record_dependency_edges(c, &name_for_edges, arch_for_edges, &edges)?;
         Ok(gen)
     })?;
-    report.hooks.extend(previous_hooks);
+    report.hooks.operations.extend(previous_plan.operations);
     report
         .hooks
+        .operations
         .extend(node.recipe.manifest.hooks.iter().copied());
+    report
+        .hooks
+        .remove_openrc_links
+        .extend(collect_enabled_openrc_links(&previous_plan.items));
     Ok(report)
+}
+
+fn collect_enabled_openrc_links(
+    items: &BTreeSet<pkg_core::HookItem>,
+) -> BTreeSet<(String, String)> {
+    let mut links = BTreeSet::new();
+    for item in items {
+        if let pkg_core::HookItem::OpenrcService(svc) = item {
+            if svc.enable {
+                links.insert((svc.name.clone(), svc.runlevel.clone()));
+            }
+        }
+    }
+    links
+}
+
+fn package_row_id(conn: &Connection, identity: &Identity) -> PkgResult<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM packages
+         WHERE name = ?1 AND version = ?2 AND abi_tag = ?3 AND opt_tag = ?4 AND arch = ?5",
+        rusqlite::params![
+            identity.name,
+            identity.version.to_string(),
+            identity.abi_tag.to_string(),
+            identity.opt_tag.to_string(),
+            identity.arch.to_string(),
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| PkgError::Db(e.to_string()))
+}
+
+pub fn active_conffile_file_map(
+    conn: &Connection,
+    store_roots: &[PathBuf],
+) -> PkgResult<BTreeMap<String, (Identity, PathBuf)>> {
+    let mut trees = Vec::new();
+    for (identity, _) in ActivationSet::current(conn)?.members.values() {
+        let store_dir = store_root_for(identity.arch, store_roots)?.join(identity.store_dir_name());
+        if store_dir.is_dir() {
+            trees.push((identity.clone(), store_dir));
+        }
+    }
+    conffile_file_map_for_trees(&trees)
+}
+
+fn conffile_file_map_for_trees(
+    trees: &[(Identity, PathBuf)],
+) -> PkgResult<BTreeMap<String, (Identity, PathBuf)>> {
+    let mut sorted_trees = trees.to_vec();
+    sorted_trees.sort_by_key(|(identity, _)| identity.store_dir_name());
+    let mut files = BTreeMap::new();
+    for (identity, store_dir) in &sorted_trees {
+        for rel in crate::conffile::conffile_rel_paths_in_store(store_dir)? {
+            files
+                .entry(format!("/{}", rel.display()))
+                .or_insert_with(|| (identity.clone(), store_dir.join(&rel)));
+        }
+    }
+    Ok(files)
+}
+
+pub fn reconcile_imported_conffile_tracking(
+    conn: &Connection,
+    active_conffile_files: &BTreeMap<String, (Identity, PathBuf)>,
+    current_import_paths: &BTreeSet<String>,
+) -> PkgResult<()> {
+    let tracked = queries::list_imported_config_paths(conn)?;
+    let existing: BTreeMap<String, String> = queries::list_conffile_state(conn)?
+        .into_iter()
+        .map(|row| (row.path, row.original_hash))
+        .collect();
+
+    for path in tracked {
+        if current_import_paths.contains(&path) {
+            continue;
+        }
+        queries::delete_imported_config_path(conn, &path)?;
+        if let Some((owner, store_file)) = active_conffile_files.get(&path) {
+            let pristine_hash = sha256_hex(&fs::read(store_file)?);
+            if existing.contains_key(&path) {
+                conn.execute(
+                    "UPDATE conffile_state SET original_hash = ?1 WHERE path = ?2",
+                    rusqlite::params![pristine_hash, path],
+                )
+                .map_err(|e| PkgError::Db(e.to_string()))?;
+            } else if let Some(package_id) = package_row_id(conn, owner)? {
+                queries::upsert_conffile_state(conn, &path, package_id, &pristine_hash)?;
+            }
+        }
+    }
+
+    for path in current_import_paths {
+        let Some((owner, store_file)) = active_conffile_files.get(path) else {
+            continue;
+        };
+        queries::insert_imported_config_path(conn, path)?;
+        if !existing.contains_key(path) {
+            if let Some(package_id) = package_row_id(conn, owner)? {
+                let pristine_hash = sha256_hex(&fs::read(store_file)?);
+                queries::upsert_conffile_state(conn, path, package_id, &pristine_hash)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upsert_conffile_entries(
+    conn: &Connection,
+    entries: &[crate::conffile::ConffileEntry],
+) -> PkgResult<()> {
+    for entry in entries {
+        if let Some(package_id) = package_row_id(conn, &entry.owner)? {
+            queries::upsert_conffile_state(conn, &entry.path, package_id, &entry.original_hash)?;
+        }
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 // ---------------------------------------------------------------------
@@ -915,7 +1174,7 @@ pub struct UndoReport {
     pub reactivated: Vec<String>,
     pub deactivated: Vec<String>,
     pub generation_id: i64,
-    pub hooks: BTreeSet<HookOperation>,
+    pub hooks: crate::hooks::HookPlan,
     /// Pin re-check warnings (§5.6: warn, never block).
     pub pin_warnings: Vec<String>,
     /// Stated-every-time limitations (§5.1: /etc is not reverted).
@@ -1515,5 +1774,219 @@ mod tests {
         assert!(glibc_pending_state(&conn, &flag).unwrap());
         queries::clear_pending_glibc(&conn).unwrap();
         assert!(!glibc_pending_state(&conn, &flag).unwrap());
+    }
+
+    #[test]
+    fn activation_plan_skips_conffile_symlinks_only_for_activation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let fhs = tmp.path().join("root");
+        fs::create_dir_all(store.join("etc/init.d")).unwrap();
+        fs::create_dir_all(fhs.join("etc")).unwrap();
+        fs::write(store.join("etc/base.conf"), b"base\n").unwrap();
+        fs::write(store.join("etc/init.d/testd"), b"#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("base.conf", store.join("etc/mtab")).unwrap();
+        std::os::unix::fs::symlink(store.join("etc/base.conf"), fhs.join("etc/base.conf")).unwrap();
+
+        let activation = plan_activation_ops(&store, &fhs).unwrap();
+        let non_dir_paths: BTreeSet<PathBuf> = activation
+            .iter()
+            .filter(|op| op.directory_mode.is_none())
+            .map(|op| op.link_path.clone())
+            .collect();
+        assert!(non_dir_paths.contains(&fhs.join("etc/init.d/testd")));
+        assert!(non_dir_paths.contains(&fhs.join("etc/mtab")));
+        assert!(!non_dir_paths.contains(&fhs.join("etc/base.conf")));
+        assert!(activation
+            .iter()
+            .any(|op| op.link_path == fhs.join("etc") && op.directory_mode.is_some()));
+
+        let deactivation = plan_deactivation_ops(&store, &fhs).unwrap();
+        assert!(deactivation
+            .iter()
+            .any(|op| op.link_path == fhs.join("etc/base.conf") && op.new_target.is_none()));
+    }
+
+    #[test]
+    fn conffile_db_state_survives_package_row_replacement() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        pkg_db::schema::init_schema(&conn).unwrap();
+
+        let insert_pkg = |id: &Identity| -> i64 {
+            queries::insert_package_with_opt_tag(
+                &conn,
+                &pkg_core::PackageId {
+                    name: id.name.clone(),
+                    version: id.version.clone(),
+                    abi_tag: id.abi_tag,
+                    arch: id.arch,
+                },
+                &id.opt_tag.to_string(),
+                Track::Source,
+                0,
+                true,
+            )
+            .unwrap()
+        };
+        let old_a = identity("a", "1.0", 1);
+        let other_b = identity("b", "1.0", 1);
+        let pid_old_a = insert_pkg(&old_a);
+        let pid_b = insert_pkg(&other_b);
+
+        queries::upsert_conffile_state(&conn, "/etc/a.conf", pid_old_a, "hash-a-old").unwrap();
+        queries::upsert_conffile_state(&conn, "/etc/gone.conf", pid_old_a, "hash-gone").unwrap();
+        queries::upsert_conffile_state(&conn, "/etc/b.conf", pid_b, "hash-b-old").unwrap();
+        queries::upsert_conffile_state(&conn, "/etc/stale-on-b.conf", pid_b, "hash-stale").unwrap();
+
+        let new_a = identity("a", "2.0", 1);
+        let entries = vec![
+            crate::conffile::ConffileEntry {
+                path: "/etc/a.conf".to_string(),
+                owner: new_a.clone(),
+                original_hash: "hash-a-new".to_string(),
+            },
+            crate::conffile::ConffileEntry {
+                path: "/etc/b.conf".to_string(),
+                owner: other_b,
+                original_hash: "hash-b-new".to_string(),
+            },
+        ];
+
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.execute("DELETE FROM conffile_state", []).unwrap();
+        conn.execute(
+            "DELETE FROM packages WHERE id = ?1",
+            rusqlite::params![pid_old_a],
+        )
+        .unwrap();
+        let pid_new_a = insert_pkg(&new_a);
+        upsert_conffile_entries(&conn, &entries).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+
+        let fk_violations: Vec<rusqlite::Result<()>> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .collect();
+        assert!(fk_violations.is_empty());
+
+        let rows = queries::list_conffile_state(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].path, "/etc/a.conf");
+        assert_eq!(rows[0].package_id, pid_new_a);
+        assert_ne!(rows[0].package_id, pid_old_a);
+        assert_eq!(rows[0].original_hash, "hash-a-new");
+        assert_eq!(rows[1].path, "/etc/b.conf");
+        assert_eq!(rows[1].package_id, pid_b);
+        assert_eq!(rows[1].original_hash, "hash-b-new");
+    }
+
+    #[test]
+    fn collect_enabled_openrc_links_selects_only_enable_true() {
+        let mut items = BTreeSet::new();
+        items.insert(pkg_core::HookItem::OpenrcService(
+            pkg_core::OpenrcServiceHook {
+                name: "testd".into(),
+                runlevel: "default".into(),
+                enable: true,
+            },
+        ));
+        items.insert(pkg_core::HookItem::OpenrcService(
+            pkg_core::OpenrcServiceHook {
+                name: "offd".into(),
+                runlevel: "boot".into(),
+                enable: false,
+            },
+        ));
+        let links = collect_enabled_openrc_links(&items);
+        assert_eq!(
+            links,
+            BTreeSet::from([("testd".to_string(), "default".to_string())])
+        );
+    }
+
+    #[test]
+    fn reconcile_imported_tracking_resets_only_dropped_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_root = tmp.path().join("store");
+        let a_id = identity("a", "1.0", 1);
+        let b_id = identity("b", "1.0", 1);
+        let a_store = store_root.join(a_id.store_dir_name());
+        let b_store = store_root.join(b_id.store_dir_name());
+        fs::create_dir_all(a_store.join("etc")).unwrap();
+        fs::create_dir_all(b_store.join("etc")).unwrap();
+        fs::write(a_store.join("etc/a.conf"), b"pkg-a-pristine\n").unwrap();
+        fs::write(b_store.join("etc/b.conf"), b"pkg-b-pristine\n").unwrap();
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        pkg_db::schema::init_schema(&conn).unwrap();
+        for id in [&a_id, &b_id] {
+            queries::insert_package_with_opt_tag(
+                &conn,
+                &pkg_core::PackageId {
+                    name: id.name.clone(),
+                    version: id.version.clone(),
+                    abi_tag: id.abi_tag,
+                    arch: id.arch,
+                },
+                &id.opt_tag.to_string(),
+                Track::Source,
+                0,
+                true,
+            )
+            .unwrap();
+        }
+        let pid_a = package_row_id(&conn, &a_id).unwrap().unwrap();
+        let pid_b = package_row_id(&conn, &b_id).unwrap().unwrap();
+        queries::upsert_conffile_state(&conn, "/etc/a.conf", pid_a, "imported-hash-a").unwrap();
+        queries::upsert_conffile_state(&conn, "/etc/b.conf", pid_b, "existing-b-hash").unwrap();
+        queries::insert_imported_config_path(&conn, "/etc/a.conf").unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "/etc/a.conf".to_string(),
+            (a_id, a_store.join("etc/a.conf")),
+        );
+        files.insert(
+            "/etc/b.conf".to_string(),
+            (b_id, b_store.join("etc/b.conf")),
+        );
+
+        let both: BTreeSet<String> = ["/etc/a.conf".to_string(), "/etc/b.conf".to_string()]
+            .into_iter()
+            .collect();
+        reconcile_imported_conffile_tracking(&conn, &files, &both).unwrap();
+        assert_eq!(
+            queries::list_imported_config_paths(&conn).unwrap(),
+            vec!["/etc/a.conf".to_string(), "/etc/b.conf".to_string()]
+        );
+        let rows = queries::list_conffile_state(&conn).unwrap();
+        assert_eq!(rows[1].original_hash, "existing-b-hash");
+
+        let live_root = tmp.path().join("root");
+        fs::create_dir_all(live_root.join("etc")).unwrap();
+        fs::write(live_root.join("etc/a.conf"), b"imported-content\n").unwrap();
+
+        let only_b: BTreeSet<String> = ["/etc/b.conf".to_string()].into_iter().collect();
+        reconcile_imported_conffile_tracking(&conn, &files, &only_b).unwrap();
+        assert_eq!(
+            queries::list_imported_config_paths(&conn).unwrap(),
+            vec!["/etc/b.conf".to_string()]
+        );
+        let rows = queries::list_conffile_state(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].original_hash, sha256_hex(b"pkg-a-pristine\n"));
+        assert_eq!(rows[1].original_hash, "existing-b-hash");
+        assert_eq!(
+            fs::read(live_root.join("etc/a.conf")).unwrap(),
+            b"imported-content\n"
+        );
+
+        queries::delete_conffile_state(&conn, "/etc/b.conf").unwrap();
+        reconcile_imported_conffile_tracking(&conn, &files, &only_b).unwrap();
+        let rows = queries::list_conffile_state(&conn).unwrap();
+        let b_row = rows.iter().find(|r| r.path == "/etc/b.conf").unwrap();
+        assert_eq!(b_row.package_id, pid_b);
     }
 }
