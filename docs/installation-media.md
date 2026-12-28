@@ -16,13 +16,13 @@ Physical-machine installation remains subject to hardware and firmware testing.
 From the main yakimo-stage3 checkout:
 
 ```sh
-sh live/build-installer.sh
+sh ../soupos-installer/build-installer.sh
 ```
 
 The script uses the existing stage 3 archive at:
 
 ```text
-image/out/yakimo-stage3-0.1.0-x86_64.tar.xz
+../soupos-installer/out/yakimo-stage3-0.1.0-x86_64.tar.xz
 ```
 
 If that file is absent, the script downloads it from the `Yakimo` release in
@@ -35,8 +35,8 @@ c14c5fcdd4323b4c9c3b3a80f35d72d305160182994e1f5af901bc7c930ebef9
 The generated files are:
 
 ```text
-image/out/yakimo-installer-0.1.0-x86_64.iso
-image/out/yakimo-installer-0.1.0-x86_64.iso.sha256
+../soupos-installer/out/yakimo-installer-0.1.0-x86_64.iso
+../soupos-installer/out/yakimo-installer-0.1.0-x86_64.iso.sha256
 ```
 
 Verify the ISO:
@@ -61,7 +61,7 @@ Unmount any mounted partitions belonging to the intended USB device. Then write
 to the **whole device**, not one of its partitions:
 
 ```sh
-sudo dd if=image/out/yakimo-installer-0.1.0-x86_64.iso \
+sudo dd if=../soupos-installer/out/yakimo-installer-0.1.0-x86_64.iso \
     of=/dev/disk/by-id/CHANGE_ME_WHOLE_USB_DEVICE \
     bs=4M status=progress conv=fsync
 ```
@@ -164,19 +164,19 @@ a deliberately formatted root.
 Boot the ISO with a persistent 40 GiB sparse test disk:
 
 ```sh
-sh live/run-installer.sh
+sh ../soupos-installer/run-installer.sh
 ```
 
 Boot that disk after installation without the ISO:
 
 ```sh
-sh live/run-installer.sh --installed
+sh ../soupos-installer/run-installer.sh --installed
 ```
 
 Run the automated UEFI install-and-reboot test:
 
 ```sh
-sh live/verify-installer.sh
+sh ../soupos-installer/verify-installer.sh
 ```
 
 The test partitions only its virtual disk. Its disk, UEFI variables, and log are
@@ -185,7 +185,7 @@ kept for diagnosis:
 ```text
 live/.build/installer/yakimo-installer-test.raw
 live/.build/installer/yakimo-installer-test.raw.ovmf-vars.fd
-image/out/installer-qemu.log
+../soupos-installer/out/installer-qemu.log
 ```
 
 A successful full test ends with `YAKIMO_INSTALLER_E2E_OK`. Do not interpret a

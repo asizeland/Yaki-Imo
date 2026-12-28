@@ -179,8 +179,8 @@ and checksum must then be updated to the newly validated archive. The full test
 is:
 
 ```sh
-sh live/build-installer.sh
-sh live/verify-installer.sh
+sh ../soupos-installer/build-installer.sh
+sh ../soupos-installer/verify-installer.sh
 ```
 
 Success requires `YAKIMO_INSTALLER_E2E_OK`, including installed-system reboot,
