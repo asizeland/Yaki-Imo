@@ -10,7 +10,7 @@ The repository uses the project's deterministic **test keys**. Do not publish
 or reuse this image as a trusted distribution.
 
 For the separate self-contained SoupOS installation ISO, see
-`docs/installation-media.md`. Its `yakimo-install` command installs SoupOS from
+[`installation-media.md`](https://github.com/asizeland/soup-project/blob/main/installation-media.md) in the `soup-project` repository. Its `yakimo-install` command installs SoupOS from
 the embedded stage 3 archive rather than running this package-manager smoke
 test appliance.
 
